@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: build_ghidra_project.sh <binary_path> <pdb_or_ir_path> <project_dir> <project_name> [options]
+
+Creates a Ghidra project from a binary (e.g. XEX/PE) and injects repaired PDB information
+via ImportPdbIr.java.
+
+Options:
+  --analyze       Run Ghidra auto-analysis after PDB import (default: -noanalysis)
+  --no-lines      Skip C13 source/line map import
+  --no-flatten    Disable flattening of anonymous nested structs inside parent structs
+  --ir-out PATH   Keep exported IR JSON at PATH instead of a temporary file
+  -h, --help      Show this help
+
+Environment:
+  GHIDRA_HOME     Ghidra installation directory (default: ~/tools/ghidra)
+  JAVA_HOME       JDK 25 directory (default: ~/tools/jdk-25 if present)
+EOF
+}
+
+if [[ $# -lt 4 ]]; then
+  usage >&2
+  exit 1
+fi
+
+BINARY_PATH="$1"
+INPUT_PDB_OR_IR="$2"
+PROJECT_DIR="$3"
+PROJECT_NAME="$4"
+shift 4
+
+ANALYZE=0
+NO_LINES=0
+NO_FLATTEN=0
+IR_OUT=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --analyze)    ANALYZE=1; shift ;;
+    --no-lines)   NO_LINES=1; shift ;;
+    --no-flatten) NO_FLATTEN=1; shift ;;
+    --ir-out)     IR_OUT="$2"; shift 2 ;;
+    -h|--help)    usage; exit 0 ;;
+    *)            echo "Unknown option: $1" >&2; exit 1 ;;
+  esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+GHIDRA_HOME="${GHIDRA_HOME:-$HOME/tools/ghidra}"
+if [[ -z "${JAVA_HOME:-}" && -d "$HOME/tools/jdk-25" ]]; then
+  export JAVA_HOME="$HOME/tools/jdk-25"
+fi
+if [[ -n "${JAVA_HOME:-}" ]]; then
+  export PATH="$JAVA_HOME/bin:$PATH"
+fi
+
+ANALYZE_HEADLESS="$GHIDRA_HOME/support/analyzeHeadless"
+if [[ ! -x "$ANALYZE_HEADLESS" ]]; then
+  echo "analyzeHeadless not found at $ANALYZE_HEADLESS (set GHIDRA_HOME)" >&2
+  exit 1
+fi
+
+TMP_IR=""
+cleanup() {
+  if [[ -n "$TMP_IR" && -f "$TMP_IR" ]]; then
+    rm -f "$TMP_IR"
+  fi
+}
+trap cleanup EXIT
+
+if [[ "$INPUT_PDB_OR_IR" == *.json ]]; then
+  IR_PATH="$INPUT_PDB_OR_IR"
+else
+  if [[ -n "$IR_OUT" ]]; then
+    IR_PATH="$IR_OUT"
+  else
+    TMP_IR="$(mktemp --suffix=.pdb-ir.json)"
+    IR_PATH="$TMP_IR"
+  fi
+  EXPORT_ARGS=("$INPUT_PDB_OR_IR" -o "$IR_PATH")
+  [[ "$NO_LINES" -eq 1 ]] && EXPORT_ARGS+=(--no-lines)
+  ruby "$REPO_ROOT/exporter/bin/pdb-export-ghidra" "${EXPORT_ARGS[@]}"
+fi
+
+mkdir -p "$PROJECT_DIR"
+POST_ARGS=("ImportPdbIr.java" "$IR_PATH")
+[[ "$NO_LINES" -eq 1 ]] && POST_ARGS+=(--no-lines)
+[[ "$NO_FLATTEN" -eq 1 ]] && POST_ARGS+=(--no-flatten-anon)
+
+HEADLESS_ARGS=(
+  "$PROJECT_DIR" "$PROJECT_NAME"
+  -import "$BINARY_PATH"
+  -scriptPath "$REPO_ROOT/ghidra"
+  -postScript "${POST_ARGS[@]}"
+)
+if [[ "$ANALYZE" -eq 0 ]]; then
+  HEADLESS_ARGS+=(-noanalysis)
+fi
+
+"$ANALYZE_HEADLESS" "${HEADLESS_ARGS[@]}"

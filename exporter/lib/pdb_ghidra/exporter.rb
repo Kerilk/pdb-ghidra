@@ -1,0 +1,892 @@
+# frozen_string_literal: true
+
+require "json"
+require "set"
+
+module PdbGhidra
+  # Exports repaired Microsoft PDB types, vtables, functions, globals, publics,
+  # and C13 source/line mappings into a versioned JSON IR for Ghidra.
+  class Exporter
+    COMPOSITE_KINDS = %i[structure class union interface].freeze
+    ANONYMOUS_PREFIXES = %w[<unnamed <anonymous __unnamed].freeze
+
+    PPC_REGISTERS = begin
+      regs = {}
+      (0..31).each { |i| regs[1 + i] = "r#{i}" }
+      regs[33] = "cr"
+      regs[34] = "xer"
+      regs[35] = "lr"
+      regs[36] = "ctr"
+      (0..31).each { |i| regs[42 + i] = "f#{i}" }
+      regs
+    end.freeze
+
+    X86_REGISTERS = {
+      17 => "eax", 18 => "ecx", 19 => "edx", 20 => "ebx",
+      21 => "esp", 22 => "ebp", 23 => "esi", 24 => "edi"
+    }.freeze
+
+    X64_REGISTERS = {
+      328 => "rax", 329 => "rcx", 330 => "rdx", 331 => "rbx",
+      332 => "rsp", 333 => "rbp", 334 => "rsi", 335 => "rdi",
+      336 => "r8",  337 => "r9",  338 => "r10", 339 => "r11",
+      340 => "r12", 341 => "r13", 342 => "r14", 343 => "r15"
+    }.freeze
+
+    attr_reader :pdb, :resolver
+
+    def initialize(pdb, repair_fieldlists: true, include_lines: true)
+      @pdb = pdb
+      @resolver = pdb.resolver
+      @repair_fieldlists = repair_fieldlists
+      @include_lines = include_lines
+    end
+
+    def export_to_file(path)
+      data, stats = build_ir
+      File.binwrite(path, JSON.generate(data))
+      stats
+    end
+
+    def build_ir
+      @resolver.repair_split_fieldlists! if @repair_fieldlists
+
+      machine = @pdb.dbi_stream&.header&.machine&.to_s || "unknown"
+      endian = big_endian_machine?(machine) ? "big" : "little"
+      pointer_size = infer_pointer_size(machine)
+
+      canonical_map, ordered_tpi_records, opaque_ids = build_canonical_type_index
+
+      exported_types = []
+      seen_type_ids = Set.new
+      vftable_count = 0
+
+      ensure_primitive = lambda do |ti|
+        return unless ti && ti < PDB::TpiStream::TYPE_INDEX_BEGIN_MIN
+        return if seen_type_ids.include?(ti)
+
+        seen_type_ids << ti
+        st = PDB::CodeView::SimpleType.new(ti)
+        exported_types << {
+          id:        ti,
+          kind:      "primitive",
+          primitive: st.kind.to_s,
+          pointer:   st.mode != :direct,
+          size:      primitive_size(st, pointer_size)
+        }
+      end
+
+      # Emit all referenced/useful TPI records in ascending ID order.
+      canon = ->(ti) { canonical_id(ti, canonical_map, ensure_primitive) }
+
+      ordered_tpi_records.each do |rec|
+        cid = rec.type_index
+        next if seen_type_ids.include?(cid)
+
+        entry = build_type_entry(rec, cid, opaque_ids.include?(cid), canon, pointer_size)
+        next unless entry
+
+        seen_type_ids << cid
+        vftable_count += 1 if entry[:vftable_slots] && !entry[:vftable_slots].empty?
+        exported_types << entry
+      end
+
+      typedefs = collect_typedefs(canon, seen_type_ids)
+      functions, mod_globals = collect_modules(machine, canon)
+      globals = collect_globals(mod_globals, canon)
+
+      covered_rvas = Set.new
+      functions.each { |f| covered_rvas << f[:rva] }
+      globals.each { |g| covered_rvas << g[:rva] }
+      publics = collect_publics(covered_rvas)
+
+      source_files, line_entries = if @include_lines
+                                     collect_lines
+                                   else
+                                     [[], []]
+                                   end
+
+      info_hdr = @pdb.info_stream&.header
+      ir = {
+        schema_version: PdbGhidra::IR_SCHEMA_VERSION,
+        metadata:       {
+          machine:      machine,
+          endian:       endian,
+          pointer_size: pointer_size,
+          guid:         info_hdr&.guid&.to_s,
+          age:          info_hdr&.age
+        },
+        types:          exported_types,
+        typedefs:       typedefs,
+        functions:      functions,
+        globals:        globals,
+        publics:        publics,
+        source_files:   source_files,
+        line_entries:   line_entries
+      }
+
+      stats = {
+        types:        exported_types.size,
+        vftables:     vftable_count,
+        typedefs:     typedefs.size,
+        functions:    functions.size,
+        globals:      globals.size,
+        publics:      publics.size,
+        source_files: source_files.size,
+        line_entries: line_entries.size
+      }
+
+      [ir, stats]
+    end
+
+    # Splits a C++ qualified name into [namespace_parts, short_name] without
+    # splitting inside template `<...>` or parameter `(...)` lists.
+    def self.split_cpp_name(full_name)
+      str = full_name.to_s
+      return [[], ""] if str.empty?
+
+      angle = 0
+      paren = 0
+      parts = []
+      seg_start = 0
+      i = 0
+      len = str.bytesize
+
+      while i < len
+        ch = str.getbyte(i)
+        case ch
+        when 60 # '<'
+          unless operator_token_at?(str, i)
+            angle += 1
+          end
+        when 62 # '>'
+          prev = i.positive? ? str.getbyte(i - 1) : 0
+          if prev != 45 && !operator_token_at?(str, i) && angle.positive?
+            angle -= 1
+          end
+        when 40 # '('
+          paren += 1 unless operator_token_at?(str, i)
+        when 41 # ')'
+          paren -= 1 if paren.positive? && !operator_token_at?(str, i)
+        when 58 # ':'
+          if angle.zero? && paren.zero? && i + 1 < len && str.getbyte(i + 1) == 58
+            parts << str.byteslice(seg_start, i - seg_start)
+            i += 2
+            seg_start = i
+            next
+          end
+        end
+        i += 1
+      end
+
+      short = str.byteslice(seg_start, len - seg_start)
+      parts.reject!(&:empty?)
+      [parts, short]
+    end
+
+    def self.operator_token_at?(str, idx)
+      # Avoid counting '<', '>', '(', ')' inside `operator<</>>/<=/->/()` as nesting
+      prefix_start = [0, idx - 10].max
+      slice = str.byteslice(prefix_start, idx - prefix_start + 2)
+      slice&.include?("operator") && !slice.match?(/operator\s*[^a-zA-Z0-9_]*\s*\(/)
+    end
+
+    def self.anonymous_short_name?(short)
+      short.empty? || ANONYMOUS_PREFIXES.any? { |p| short.start_with?(p) }
+    end
+
+    private
+
+    def big_endian_machine?(machine)
+      machine.start_with?("powerpc")
+    end
+
+    def infer_pointer_size(machine)
+      return 8 if machine.include?("amd64") || machine.include?("arm64") || machine.include?("ia64")
+
+      tpi = @pdb.tpi_stream
+      if tpi
+        tpi.records.each do |rec|
+          next unless rec.kind == :pointer && rec.payload
+
+          sz = rec.payload.size
+          return sz if sz == 4 || sz == 8
+        end
+      end
+      4
+    end
+
+    def primitive_size(st, pointer_size)
+      return pointer_size unless st.mode == :direct
+
+      case st.kind
+      when :void, :none then 0
+      when :int8, :uint8, :signed_char, :narrow_char, :unsigned_char, :bool8, :char8 then 1
+      when :short, :ushort, :int16_short, :uint16_short, :wide_char, :char16, :bool16 then 2
+      when :long, :ulong, :int32, :uint32, :float32, :float32_pp, :hresult, :char32, :bool32 then 4
+      when :float48 then 6
+      when :quad, :uquad, :int64, :uint64, :float64, :bool64, :complex32 then 8
+      when :float80 then 10
+      when :int128, :uint128, :oct, :uoct, :float128, :bool128, :complex64 then 16
+      when :complex80 then 20
+      when :complex128 then 32
+      else 4
+      end
+    end
+
+    def canonical_group_key(rec)
+      p = rec.payload
+      if rec.kind == :enum
+        uname = p.has_unique_name? && p.unique_name ? p.unique_name : ""
+        rname = p.name.to_s
+        if uname.empty? && self.class.anonymous_short_name?(rname.split("::").last.to_s)
+          return [:enum, rec.type_index]
+        end
+        return [:enum, uname.empty? ? rname : uname]
+      end
+
+      kind_group = rec.kind == :union ? :union : :struct
+      uname = p.has_unique_name? && p.unique_name ? p.unique_name : ""
+      rname = p.name.to_s
+      short = rname.split("::").last.to_s
+      if uname.empty? && self.class.anonymous_short_name?(short)
+        return [kind_group, rec.type_index]
+      end
+
+      [kind_group, uname.empty? ? rname : uname]
+    end
+
+    def record_score(rec)
+      p = rec.payload
+      if rec.kind == :enum
+        p.enumerator_count
+      else
+        (p.member_count << 32) | p.byte_size.value
+      end
+    end
+
+    def build_canonical_type_index
+      tpi = @pdb.tpi_stream
+      return [{}, [], Set.new] unless tpi
+
+      best_defs = {}
+      fwd_refs = {}
+      canonical_map = {}
+
+      tpi.records.each do |rec|
+        next unless rec.kind == :enum || COMPOSITE_KINDS.include?(rec.kind)
+        p = rec.payload
+        next unless p
+
+        gkey = canonical_group_key(rec)
+        if p.forward_ref?
+          fwd_refs[gkey] ||= rec
+        else
+          prev = best_defs[gkey]
+          best_defs[gkey] = rec if prev.nil? || record_score(rec) > record_score(prev)
+        end
+      end
+
+      opaque_ids = Set.new
+      tpi.records.each do |rec|
+        next unless rec.kind == :enum || COMPOSITE_KINDS.include?(rec.kind)
+        p = rec.payload
+        next unless p
+
+        gkey = canonical_group_key(rec)
+        target = best_defs[gkey]
+        if target
+          canonical_map[rec.type_index] = target.type_index
+        else
+          fwd = fwd_refs[gkey]
+          canonical_map[rec.type_index] = fwd.type_index
+          opaque_ids << fwd.type_index
+        end
+      end
+
+      # Build ordered list excluding superseded duplicates/forward refs and internal helper records
+      ordered = []
+      seen_canon = Set.new
+      tpi.records.each do |rec|
+        next if %i[fieldlist methodlist arglist vtshape].include?(rec.kind)
+
+        cid = canonical_map[rec.type_index] || rec.type_index
+        next unless cid == rec.type_index
+        next if seen_canon.include?(cid)
+
+        seen_canon << cid
+        ordered << rec
+      end
+
+      [canonical_map, ordered, opaque_ids]
+    end
+
+    def canonical_id(ti, canonical_map, ensure_primitive)
+      return nil if ti.nil? || ti.zero?
+      if ti < PDB::TpiStream::TYPE_INDEX_BEGIN_MIN
+        ensure_primitive.call(ti)
+        return ti
+      end
+
+      canonical_map[ti] || ti
+    end
+
+    def build_type_entry(rec, cid, is_opaque, canon, pointer_size)
+      p = rec.payload
+      return nil unless p
+
+      case rec.kind
+      when :pointer
+        attr = p.attributes
+        {
+          id:           cid,
+          kind:         "pointer",
+          pointer_mode: attr.pointer_mode.to_s,
+          pointee_id:   canon.call(p.pointee_type),
+          size:         p.size.positive? ? p.size : pointer_size,
+          const:        p.const?,
+          volatile:     p.volatile?
+        }
+      when :modifier
+        {
+          id:        cid,
+          kind:      "modifier",
+          target_id: canon.call(p.modified_type),
+          const:     p.const?,
+          volatile:  p.volatile?
+        }
+      when :array
+        {
+          id:         cid,
+          kind:       "array",
+          target_id:  canon.call(p.element_type),
+          size:       p.byte_size.value,
+          name:       p.name.to_s
+        }
+      when :enum
+        raw_name = p.name.to_s
+        ns, short = self.class.split_cpp_name(raw_name)
+        anon = self.class.anonymous_short_name?(short)
+        short = format("_anon_enum_0x%x", cid) if anon
+        enums = []
+        unless p.forward_ref? || p.field_list.zero?
+          @resolver.flatten_field_list(p.field_list).each do |e|
+            next unless e.is_a?(PDB::CodeView::FieldList::Enumerator)
+
+            enums << { name: e.name.to_s, value: e.value.value }
+          end
+        end
+        {
+          id:          cid,
+          kind:        "enum",
+          name:        raw_name,
+          short_name:  short,
+          namespace:   ns,
+          anonymous:   anon,
+          forward_ref: is_opaque,
+          target_id:   canon.call(p.underlying_type),
+          enumerators: enums
+        }
+      when *COMPOSITE_KINDS
+        build_composite_entry(rec, cid, is_opaque, canon, pointer_size)
+      when :procedure
+        arg_ids = extract_arglist(p.arg_list_type).map { |ati| canon.call(ati) }
+        {
+          id:                 cid,
+          kind:               "procedure",
+          return_type_id:     canon.call(p.return_type),
+          calling_convention: p.calling_convention.to_s,
+          arg_type_ids:       arg_ids
+        }
+      when :mfunction
+        arg_ids = extract_arglist(p.arg_list_type).map { |ati| canon.call(ati) }
+        {
+          id:                 cid,
+          kind:               "mfunction",
+          return_type_id:     canon.call(p.return_type),
+          class_type_id:      canon.call(p.class_type),
+          this_type_id:       p.this_type.zero? ? nil : canon.call(p.this_type),
+          calling_convention: p.calling_convention.to_s,
+          this_adjustment:    p.this_pointer_adjustment,
+          arg_type_ids:       arg_ids
+        }
+      when :bitfield
+        # Bitfields are inlined directly on parent struct/union fields.
+        canon.call(p.underlying_type)
+        nil
+      end
+    end
+
+    def build_composite_entry(rec, cid, is_opaque, canon, pointer_size)
+      p = rec.payload
+      raw_name = p.name.to_s
+      ns, short = self.class.split_cpp_name(raw_name)
+      anon = self.class.anonymous_short_name?(short)
+      kind_str = case rec.kind
+                 when :structure then "struct"
+                 when :union     then "union"
+                 else rec.kind.to_s
+                 end
+      if anon
+        short = format("_anon_%s_0x%x", rec.kind == :union ? "union" : "struct", cid)
+      end
+
+      bases = []
+      fields = []
+      vftable_offset = nil
+      vftable_slots = []
+      vftable_parent_id = nil
+
+      unless p.forward_ref? || p.field_list.zero?
+        fl_entries = @resolver.flatten_field_list(p.field_list)
+        vt_entries = {}
+
+        fl_entries.each do |e|
+          case e
+          when PDB::CodeView::FieldList::BaseClass
+            bases << {
+              type_id: canon.call(e.base_type),
+              offset:  e.offset.value,
+              virtual: false
+            }
+          when PDB::CodeView::FieldList::VirtualBaseClass
+            bases << {
+              type_id:          canon.call(e.base_type),
+              vbptr_offset:     e.vbptr_offset.value,
+              vbtable_index:    e.vbtable_index.value,
+              virtual:          true
+            }
+          when PDB::CodeView::FieldList::VFuncTab
+            vftable_offset ||= 0
+          when PDB::CodeView::FieldList::VFuncOff
+            vftable_offset ||= e.offset
+          when PDB::CodeView::FieldList::DataMember
+            mtype = e.member_type
+            tpi_rec = @pdb.tpi_stream[mtype] if mtype >= PDB::TpiStream::TYPE_INDEX_BEGIN_MIN
+            if tpi_rec && tpi_rec.kind == :bitfield
+              bf = tpi_rec.payload
+              fields << {
+                name:     e.name.to_s,
+                offset:   e.offset.value,
+                type_id:  nil,
+                bitfield: {
+                  base_type_id: canon.call(bf.underlying_type),
+                  bit_offset:   bf.position,
+                  bit_size:     bf.length
+                }
+              }
+            else
+              fields << {
+                name:    e.name.to_s,
+                offset:  e.offset.value,
+                type_id: canon.call(mtype)
+              }
+            end
+          when PDB::CodeView::FieldList::OneMethod
+            if e.introducing_virtual? && e.vtable_offset
+              idx = e.vtable_offset / pointer_size
+              vt_entries[idx] ||= {
+                offset:  e.vtable_offset,
+                name:    e.name.to_s,
+                type_id: canon.call(e.method_type)
+              }
+            end
+          when PDB::CodeView::FieldList::OverloadedMethod
+            ml_rec = @pdb.tpi_stream[e.method_list]
+            if ml_rec && ml_rec.kind == :methodlist
+              mname = e.name.to_s
+              ml_rec.payload.entries.each do |me|
+                next unless me.introducing_virtual? && me.vtable_offset
+
+                idx = me.vtable_offset / pointer_size
+                vt_entries[idx] ||= {
+                  offset:  me.vtable_offset,
+                  name:    mname,
+                  type_id: canon.call(me.method_type)
+                }
+              end
+            end
+          end
+        end
+
+        if p.respond_to?(:vtable_shape) && !p.vtable_shape.zero? && !vt_entries.empty?
+          vftable_offset ||= 0
+          first_direct_base = bases.find { |b| !b[:virtual] }
+          if first_direct_base
+            base_def = @resolver.resolve_full_definition(first_direct_base[:type_id])
+            bp = base_def&.payload
+            if bp && bp.respond_to?(:vtable_shape) && !bp.vtable_shape.zero?
+              vftable_parent_id = canon.call(base_def.type_index)
+            end
+          end
+          vftable_slots = vt_entries.keys.sort.map { |idx| vt_entries[idx] }
+        end
+      end
+
+      entry = {
+        id:          cid,
+        kind:        kind_str,
+        name:        raw_name,
+        short_name:  short,
+        namespace:   ns,
+        anonymous:   anon,
+        forward_ref: is_opaque,
+        size:        p.byte_size.value,
+        fields:      fields
+      }
+      entry[:bases] = bases unless bases.empty?
+      entry[:vftable_offset] = vftable_offset unless vftable_offset.nil?
+      entry[:vftable_parent_id] = vftable_parent_id unless vftable_parent_id.nil?
+      entry[:vftable_slots] = vftable_slots unless vftable_slots.empty?
+      entry
+    end
+
+    def extract_arglist(arglist_ti)
+      return [] if arglist_ti.nil? || arglist_ti.zero?
+
+      rec = @pdb.tpi_stream[arglist_ti]
+      return [] unless rec && rec.kind == :arglist
+
+      rec.payload.arg_types
+    end
+
+    def collect_typedefs(canon, seen_type_ids)
+      sym_stream = @pdb.symbol_records
+      return [] unless sym_stream
+
+      seen = Set.new
+      result = []
+      sym_stream.records.each do |sym|
+        next unless sym.kind == :s_udt
+
+        p = sym.payload
+        next unless p
+
+        name = p.name.to_s
+        next if name.empty?
+
+        tid = canon.call(p.type_index)
+        next unless tid
+
+        # Skip redundant typedefs identical to the target record's own name (classic C++ PDB S_UDT)
+        trec = tid >= PDB::TpiStream::TYPE_INDEX_BEGIN_MIN ? @pdb.tpi_stream[tid] : nil
+        next if trec && trec.payload.respond_to?(:name) && trec.payload.name.to_s == name
+
+        key = [name, tid]
+        next if seen.include?(key)
+
+        seen << key
+        ns, short = self.class.split_cpp_name(name)
+        result << {
+          name:       name,
+          short_name: short,
+          namespace:  ns,
+          target_id:  tid
+        }
+      end
+      result
+    end
+
+    def collect_globals(mod_globals, canon)
+      by_key = {}
+      ingest = lambda do |sym, scope|
+        p = sym.payload
+        return unless p
+
+        rva = @resolver.segment_offset_to_rva(p.segment, p.offset)
+        return unless rva && rva.positive?
+
+        name = p.name.to_s
+        return if name.empty?
+
+        key = [rva, name]
+        return if by_key.key?(key)
+
+        ns, short = self.class.split_cpp_name(name)
+        by_key[key] = {
+          rva:        rva,
+          name:       name,
+          short_name: short,
+          namespace:  ns,
+          scope:      scope,
+          type_id:    canon.call(p.type_index)
+        }
+      end
+
+      if (sym_stream = @pdb.symbol_records)
+        sym_stream.records.each do |sym|
+          case sym.kind
+          when :s_gdata32 then ingest.call(sym, "global")
+          when :s_ldata32 then ingest.call(sym, "local")
+          end
+        end
+      end
+
+      mod_globals.each do |sym|
+        scope = sym.kind == :s_gdata32 ? "global" : "local"
+        ingest.call(sym, scope)
+      end
+
+      by_key.values.sort_by { |g| g[:rva] }
+    end
+
+    def collect_publics(covered_rvas)
+      sym_stream = @pdb.symbol_records
+      return [] unless sym_stream
+
+      seen_rvas = Set.new
+      result = []
+      sym_stream.publics.each do |sym|
+        p = sym.payload
+        next unless p
+
+        rva = @resolver.segment_offset_to_rva(p.segment, p.offset)
+        next unless rva && rva.positive?
+        next if covered_rvas.include?(rva) || seen_rvas.include?(rva)
+
+        name = p.name.to_s
+        next if name.empty?
+
+        seen_rvas << rva
+        ns, short = self.class.split_cpp_name(name)
+        result << {
+          rva:         rva,
+          name:        name,
+          short_name:  short,
+          namespace:   ns,
+          is_code:     p.code?,
+          is_function: p.function?
+        }
+      end
+      result.sort_by { |pub| pub[:rva] }
+    end
+
+    def collect_modules(machine, canon)
+      functions = {}
+      mod_globals = []
+
+      @pdb.load_all_modules!.each_value do |mod|
+        next unless mod
+
+        cur_proc = nil
+        depth = 0
+        proc_vars = []
+
+        mod.symbols.each do |sym|
+          case sym.kind
+          when :s_gproc32, :s_lproc32, :s_gproc32_id, :s_lproc32_id
+            if cur_proc.nil?
+              cur_proc = sym
+              depth = 1
+              proc_vars = []
+            else
+              depth += 1
+            end
+          when :s_block32, :s_with32, :s_thunk32, :s_inlinesite, :s_inlinesite2,
+               :s_manslot, :s_sepcode
+            depth += 1 if cur_proc
+          when :s_end, :s_inlinesite_end
+            if cur_proc
+              depth -= 1
+              if depth <= 0
+                emit_proc(cur_proc, proc_vars, machine, canon, functions)
+                cur_proc = nil
+                proc_vars = []
+                depth = 0
+              end
+            end
+          when :s_register
+            if cur_proc && depth == 1
+              p = sym.payload
+              proc_vars << {
+                name:     p.name.to_s,
+                type_id:  canon.call(p.type_index),
+                storage:  "register",
+                register: map_register(machine, p.register)
+              }
+            end
+          when :s_regrel32
+            if cur_proc && depth == 1
+              p = sym.payload
+              proc_vars << {
+                name:     p.name.to_s,
+                type_id:  canon.call(p.type_index),
+                storage:  "stack",
+                register: map_register(machine, p.register),
+                offset:   p.offset
+              }
+            end
+          when :s_bprel32
+            if cur_proc && depth == 1
+              p = sym.payload
+              proc_vars << {
+                name:    p.name.to_s,
+                type_id: canon.call(p.type_index),
+                storage: "bprel",
+                offset:  p.offset
+              }
+            end
+          when :s_gdata32, :s_ldata32
+            mod_globals << sym
+          end
+        end
+
+        emit_proc(cur_proc, proc_vars, machine, canon, functions) if cur_proc
+      end
+
+      [functions.values.sort_by { |f| f[:rva] }, mod_globals]
+    end
+
+    def emit_proc(sym, vars, machine, canon, functions)
+      p = sym.payload
+      return unless p
+
+      rva = @resolver.segment_offset_to_rva(p.segment, p.offset)
+      return unless rva && rva.positive?
+
+      name = p.name.to_s
+      ns, short = self.class.split_cpp_name(name)
+      sig_tid = canon.call(p.type_index)
+
+      params, locals = partition_proc_vars(vars, sig_tid, machine, canon)
+
+      entry = {
+        rva:        rva,
+        size:       p.code_size,
+        name:       name,
+        short_name: short,
+        namespace:  ns,
+        scope:      (sym.kind == :s_gproc32 || sym.kind == :s_gproc32_id) ? "global" : "local",
+        type_id:    sig_tid
+      }
+      entry[:params] = params unless params.empty?
+      entry[:locals] = locals unless locals.empty?
+
+      prev = functions[rva]
+      if prev.nil? || (entry[:scope] == "global" && prev[:scope] != "global")
+        functions[rva] = entry
+      end
+    end
+
+    def partition_proc_vars(vars, sig_tid, machine, canon)
+      return [[], vars] unless sig_tid && sig_tid >= PDB::TpiStream::TYPE_INDEX_BEGIN_MIN
+
+      rec = @pdb.tpi_stream[sig_tid]
+      return [[], vars] unless rec && (rec.kind == :procedure || rec.kind == :mfunction)
+
+      arg_types = extract_arglist(rec.payload.arg_list_type).map { |ti| canon.call(ti) }
+      is_method = rec.kind == :mfunction && rec.payload.this_type != 0
+
+      candidates = vars.dup
+      if is_method && !candidates.empty?
+        first_idx = candidates.index { |v| v[:name] == "this" }
+        candidates.delete_at(first_idx) if first_idx
+      end
+
+      params = Array.new(arg_types.size)
+      used = Set.new
+      arg_types.each_with_index do |expected_tid, i|
+        match_idx = candidates.each_with_index do |v, ci|
+          next if used.include?(ci)
+          next unless param_candidate?(v, machine)
+
+          break ci if v[:type_id] == expected_tid
+        end
+        if match_idx.is_a?(Integer)
+          used << match_idx
+          params[i] = candidates[match_idx]
+        end
+      end
+
+      locals = candidates.each_with_index.filter_map { |v, ci| v unless used.include?(ci) }
+      params = params.compact.empty? ? [] : params
+      [params, locals]
+    end
+
+    def param_candidate?(var, machine)
+      if var[:storage] == "register"
+        reg = var[:register]
+        return true if reg.nil?
+        if machine.start_with?("powerpc")
+          return /\Ar(?:[3-9]|10)\z/.match?(reg) || /\Af(?:[1-9]|1[0-3])\z/.match?(reg)
+        end
+        return true
+      end
+      # On stack, positive offsets are usually incoming/home parameter slots
+      var[:offset].nil? || var[:offset] >= 0
+    end
+
+    def map_register(machine, reg_id)
+      if machine.start_with?("powerpc")
+        PPC_REGISTERS[reg_id] || "reg_#{reg_id}"
+      elsif machine == "amd64"
+        X64_REGISTERS[reg_id] || "reg_#{reg_id}"
+      elsif machine == "x86"
+        X86_REGISTERS[reg_id] || "reg_#{reg_id}"
+      else
+        "reg_#{reg_id}"
+      end
+    end
+
+    def collect_lines
+      names = @pdb.names
+      has_omap = @pdb.omap_from_src && !@pdb.omap_from_src.empty?
+
+      source_files = []
+      file_id_by_key = {}
+      line_entries = []
+
+      @pdb.load_all_modules!.each_value do |mod|
+        next unless mod
+
+        checksums = mod.file_checksums
+        mod.line_fragments.each do |frag|
+          frag_seg = frag.header.reloc_segment
+          frag_off = frag.header.reloc_offset
+          frag_len = frag.header.code_size
+          frag_rva = @resolver.segment_offset_to_rva(frag_seg, frag_off, omap: false)
+          next unless frag_rva
+
+          frag.blocks.each do |blk|
+            chk = checksums&.at_offset(blk.header.file_checksum_offset)
+            raw_path = chk && names ? names.string_at(chk.file_name_offset) : nil
+            next if raw_path.nil? || raw_path.empty?
+
+            chk_type = chk.hash_type.to_s
+            chk_hex = chk_type == "none" ? nil : chk.checksum_hex
+            fkey = [raw_path, chk_type, chk_hex]
+            fid = file_id_by_key[fkey]
+            unless fid
+              fid = source_files.size
+              file_id_by_key[fkey] = fid
+              source_files << {
+                id:            fid,
+                path:          raw_path,
+                checksum_type: chk_type,
+                checksum_hex:  chk_hex
+              }
+            end
+
+            lines = blk.lines
+            lines.each_with_index do |ln, idx|
+              rva = if has_omap
+                      @resolver.segment_offset_to_rva(frag_seg, frag_off + ln.offset, omap: true)
+                    else
+                      frag_rva + ln.offset
+                    end
+              next unless rva && rva.positive?
+
+              next_off = idx + 1 < lines.size ? lines[idx + 1].offset : frag_len
+              len = next_off - ln.offset
+              len = 4 if len <= 0
+              len = 0x1000 if len > 0x1000
+              line_entries << [rva, len, fid, ln.start_line]
+            end
+          end
+        end
+      end
+
+      [source_files, line_entries]
+    end
+  end
+end

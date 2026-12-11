@@ -1,0 +1,51 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "optparse"
+require_relative "../lib/pdb_ghidra"
+
+options = {
+  output: nil,
+  repair: true,
+  lines:  true
+}
+
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: pdb-export-ghidra <input.pdb> -o <output.json> [options]"
+
+  opts.on("-o", "--output PATH", "Output JSON IR path (required)") { |v| options[:output] = v }
+  opts.on("--[no-]repair", "Repair split-LF_FIELDLIST seam corruption (default: true)") { |v| options[:repair] = v }
+  opts.on("--[no-]lines", "Export C13 source files and line mappings (default: true)") { |v| options[:lines] = v }
+  opts.on("-v", "--version", "Show version") { puts "pdb-export-ghidra #{PdbGhidra::VERSION}"; exit }
+  opts.on("-h", "--help", "Show help") { puts opts; exit }
+end
+
+parser.parse!
+pdb_path = ARGV[0]
+if pdb_path.nil? || options[:output].nil?
+  warn parser.banner
+  exit 1
+end
+unless File.file?(pdb_path)
+  warn "PDB file not found: #{pdb_path}"
+  exit 1
+end
+
+t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+stats = PDB::File.open(pdb_path) do |pdb|
+  exporter = PdbGhidra::Exporter.new(
+    pdb,
+    repair_fieldlists: options[:repair],
+    include_lines:     options[:lines]
+  )
+  exporter.export_to_file(options[:output])
+end
+elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+
+puts format(
+  "Exported %s in %.2fs: %d types (%d vftables), %d typedefs, %d functions, %d globals, %d publics, %d source files, %d line entries",
+  options[:output], elapsed,
+  stats[:types], stats[:vftables], stats[:typedefs],
+  stats[:functions], stats[:globals], stats[:publics],
+  stats[:source_files], stats[:line_entries]
+)
