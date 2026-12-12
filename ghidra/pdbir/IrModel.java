@@ -27,6 +27,7 @@ public final class IrModel {
         public int pointer_size;
         public String guid;
         public Integer age;
+        public boolean has_ipi_type_sources;
     }
 
     public static final class TypeDef {
@@ -50,6 +51,9 @@ public final class IrModel {
         public List<String> namespace;
         public boolean anonymous;
         public boolean forward_ref;
+        public String source_file;
+        public Integer source_line;
+        public String source_origin;
         public List<EnumeratorEntry> enumerators;
         public List<FieldEntry> fields;
         public List<BaseEntry> bases;
@@ -60,6 +64,7 @@ public final class IrModel {
         public Integer class_type_id;
         public Integer this_type_id;
         public String calling_convention;
+        public boolean varargs;
         public int this_adjustment;
         public List<Integer> arg_type_ids;
     }

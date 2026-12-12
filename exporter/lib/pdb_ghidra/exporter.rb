@@ -9,6 +9,7 @@ module PdbGhidra
   class Exporter
     COMPOSITE_KINDS = %i[structure class union interface].freeze
     ANONYMOUS_PREFIXES = %w[<unnamed <anonymous __unnamed].freeze
+    HEADER_EXT_RE = /\.(?:h|hpp|hxx|hh|inl|inc)\z/i
 
     PPC_REGISTERS = begin
       regs = {}
@@ -56,6 +57,8 @@ module PdbGhidra
       pointer_size = infer_pointer_size(machine)
 
       canonical_map, ordered_tpi_records, opaque_ids = build_canonical_type_index
+      ipi_type_sources = collect_ipi_type_sources(canonical_map)
+      has_ipi_type_sources = !ipi_type_sources.empty?
 
       exported_types = []
       seen_type_ids = Set.new
@@ -92,7 +95,11 @@ module PdbGhidra
       end
 
       typedefs = collect_typedefs(canon, seen_type_ids)
-      functions, thunks, mod_globals = collect_modules(machine, canon)
+      functions, thunks, mod_globals, c13_type_sources = collect_modules(
+        machine, canon, canonical_map, collect_type_sources: !has_ipi_type_sources
+      )
+      type_sources = has_ipi_type_sources ? ipi_type_sources : c13_type_sources
+      type_source_count = attach_type_sources(exported_types, type_sources)
       globals = collect_globals(mod_globals, canon)
 
       covered_rvas = Set.new
@@ -113,11 +120,12 @@ module PdbGhidra
       ir = {
         schema_version: PdbGhidra::IR_SCHEMA_VERSION,
         metadata:       {
-          machine:      machine,
-          endian:       endian,
-          pointer_size: pointer_size,
-          guid:         info_hdr&.guid&.to_s,
-          age:          info_hdr&.age
+          machine:              machine,
+          endian:               endian,
+          pointer_size:         pointer_size,
+          guid:                 info_hdr&.guid&.to_s,
+          age:                  info_hdr&.age,
+          has_ipi_type_sources: has_ipi_type_sources
         },
         types:          exported_types,
         typedefs:       typedefs,
@@ -131,6 +139,7 @@ module PdbGhidra
 
       stats = {
         types:        exported_types.size,
+        type_sources: type_source_count,
         vftables:     vftable_count,
         typedefs:     typedefs.size,
         functions:    functions.size,
@@ -395,17 +404,21 @@ module PdbGhidra
       when *COMPOSITE_KINDS
         build_composite_entry(rec, cid, is_opaque, canon, pointer_size)
       when :procedure
-        arg_ids = extract_arglist(p.arg_list_type).map { |ati| canon.call(ati) }
-        {
+        raw_args, varargs = extract_arglist(p.arg_list_type)
+        arg_ids = raw_args.map { |ati| canon.call(ati) }
+        entry = {
           id:                 cid,
           kind:               "procedure",
           return_type_id:     canon.call(p.return_type),
           calling_convention: p.calling_convention.to_s,
           arg_type_ids:       arg_ids
         }
+        entry[:varargs] = true if varargs
+        entry
       when :mfunction
-        arg_ids = extract_arglist(p.arg_list_type).map { |ati| canon.call(ati) }
-        {
+        raw_args, varargs = extract_arglist(p.arg_list_type)
+        arg_ids = raw_args.map { |ati| canon.call(ati) }
+        entry = {
           id:                 cid,
           kind:               "mfunction",
           return_type_id:     canon.call(p.return_type),
@@ -415,6 +428,8 @@ module PdbGhidra
           this_adjustment:    p.this_pointer_adjustment,
           arg_type_ids:       arg_ids
         }
+        entry[:varargs] = true if varargs
+        entry
       when :bitfield
         # Bitfields are inlined directly on parent struct/union fields.
         canon.call(p.underlying_type)
@@ -458,7 +473,7 @@ module PdbGhidra
             bases << {
               type_id:          canon.call(e.base_type),
               vbptr_offset:     e.vbptr_offset.value,
-              vbtable_index:    e.vbtable_index.value,
+              vbtable_index:    e.vtable_index.value,
               virtual:          true
             }
           when PDB::CodeView::FieldList::VFuncTab
@@ -547,12 +562,17 @@ module PdbGhidra
     end
 
     def extract_arglist(arglist_ti)
-      return [] if arglist_ti.nil? || arglist_ti.zero?
+      return [[], false] if arglist_ti.nil? || arglist_ti.zero?
 
       rec = @pdb.tpi_stream[arglist_ti]
-      return [] unless rec && rec.kind == :arglist
+      return [[], false] unless rec && rec.kind == :arglist
 
-      rec.payload.arg_types
+      types = rec.payload.arg_types
+      if !types.empty? && types.last.zero?
+        [types[0...-1], true]
+      else
+        [types, false]
+      end
     end
 
     def collect_typedefs(canon, seen_type_ids)
@@ -709,14 +729,17 @@ module PdbGhidra
       result.sort_by { |pub| pub[:rva] }
     end
 
-    def collect_modules(machine, canon)
+    def collect_modules(machine, canon, canonical_map, collect_type_sources: false)
       functions = {}
       thunks = {}
       mod_globals = []
+      class_file_counts = collect_type_sources ? Hash.new { |h, k| h[k] = Hash.new(0) } : nil
+      names = collect_type_sources ? @pdb.names : nil
 
       @pdb.load_all_modules!.each_value do |mod|
         next unless mod
 
+        frag_files = collect_type_sources ? build_module_frag_files(mod, names) : nil
         cur_proc = nil
         depth = 0
         proc_vars = []
@@ -746,6 +769,7 @@ module PdbGhidra
               depth -= 1
               if depth <= 0
                 emit_proc(cur_proc, proc_vars, machine, canon, functions)
+                record_proc_class_file(cur_proc, canonical_map, frag_files, class_file_counts) if collect_type_sources
                 cur_proc = nil
                 proc_vars = []
                 depth = 0
@@ -789,11 +813,133 @@ module PdbGhidra
           end
         end
 
-        emit_proc(cur_proc, proc_vars, machine, canon, functions) if cur_proc
+        if cur_proc
+          emit_proc(cur_proc, proc_vars, machine, canon, functions)
+          record_proc_class_file(cur_proc, canonical_map, frag_files, class_file_counts) if collect_type_sources
+        end
       end
 
       thunks.reject! { |rva, _| functions.key?(rva) }
-      [functions.values.sort_by { |f| f[:rva] }, thunks.values.sort_by { |t| t[:rva] }, mod_globals]
+      c13_sources = collect_type_sources ? finalize_c13_type_sources(class_file_counts) : {}
+      [functions.values.sort_by { |f| f[:rva] }, thunks.values.sort_by { |t| t[:rva] }, mod_globals, c13_sources]
+    end
+
+    def build_module_frag_files(mod, names)
+      return {} unless names && mod.respond_to?(:line_fragments)
+
+      checksums = mod.file_checksums
+      return {} unless checksums
+
+      frag_files = {}
+      mod.line_fragments.each do |frag|
+        key = [frag.header.reloc_segment, frag.header.reloc_offset]
+        next if frag_files.key?(key)
+
+        blk = frag.blocks.first
+        next unless blk
+
+        chk = checksums.at_offset(blk.header.file_checksum_offset)
+        raw_path = chk ? names.string_at(chk.file_name_offset) : nil
+        frag_files[key] = raw_path if raw_path && !raw_path.empty?
+      end
+      frag_files
+    end
+
+    def record_proc_class_file(sym, canonical_map, frag_files, class_file_counts)
+      p = sym.payload
+      return unless p
+
+      rec = @pdb.tpi_stream[p.type_index]
+      return unless rec && rec.kind == :mfunction && rec.payload
+
+      ct = rec.payload.class_type
+      return if ct.nil? || ct.zero?
+
+      fname = frag_files[[p.segment, p.offset]]
+      return unless fname
+
+      cid = canonical_map[ct] || ct
+      class_file_counts[cid][fname] += 1
+    end
+
+    def finalize_c13_type_sources(class_file_counts)
+      sources = {}
+      class_file_counts.each do |cid, counts|
+        headers, others = counts.partition { |fn, _| HEADER_EXT_RE.match?(fn) }
+        pool = headers.empty? ? others : headers
+        chosen, = pool.max_by { |fn, cnt| [cnt, -fn.downcase.length, fn.downcase] }
+        next unless chosen
+
+        sources[cid] = { file: chosen, line: nil, origin: "method_c13" }
+      end
+      sources
+    end
+
+    def collect_ipi_type_sources(canonical_map)
+      ipi = @pdb.respond_to?(:ipi_stream) ? @pdb.ipi_stream : nil
+      return {} unless ipi
+
+      names = @pdb.respond_to?(:names) ? @pdb.names : nil
+      sources = {}
+
+      ipi.records.each do |rec|
+        p = rec.payload
+        next unless p && (rec.kind == :udt_mod_src_line || rec.kind == :udt_src_line)
+
+        cid = canonical_map[p.udt_type] || p.udt_type
+        existing = sources[cid]
+        next if existing && existing[:is_header]
+
+        raw_path = resolve_ipi_source_path(ipi, names, p.source_file_id, names_first: rec.kind == :udt_mod_src_line)
+        next if raw_path.nil? || raw_path.empty?
+
+        is_hdr = HEADER_EXT_RE.match?(raw_path)
+        next if existing && !is_hdr
+
+        sources[cid] = {
+          file:      raw_path,
+          line:      p.line_number,
+          origin:    "ipi",
+          is_header: is_hdr
+        }
+      end
+
+      sources
+    end
+
+    def resolve_ipi_source_path(ipi, names, sfid, names_first:)
+      if names_first
+        path = names ? names.string_at(sfid) : nil
+        return path unless path.nil? || path.empty?
+
+        srec = ipi[sfid]
+        return srec.payload.text.to_s if srec && srec.kind == :string_id && srec.payload
+      else
+        srec = ipi[sfid]
+        path = srec && srec.kind == :string_id && srec.payload ? srec.payload.text.to_s : nil
+        return path unless path.nil? || path.empty?
+
+        return names.string_at(sfid) if names
+      end
+      nil
+    end
+
+    def attach_type_sources(exported_types, type_sources)
+      return 0 if type_sources.empty?
+
+      attached = 0
+      exported_types.each do |entry|
+        next unless %w[enum struct class interface union].include?(entry[:kind])
+
+        src = type_sources[entry[:id]]
+        next unless src
+
+        entry[:source_file] = src[:file]
+        entry[:source_line] = src[:line] if src[:origin] == "ipi" && src[:line]&.positive?
+        entry[:source_origin] = src[:origin]
+        attached += 1
+      end
+      attached
     end
 
     def emit_thunk(sym, thunks)
@@ -852,7 +998,8 @@ module PdbGhidra
       rec = @pdb.tpi_stream[sig_tid]
       return [[], vars] unless rec && (rec.kind == :procedure || rec.kind == :mfunction)
 
-      arg_types = extract_arglist(rec.payload.arg_list_type).map { |ti| canon.call(ti) }
+      raw_args, = extract_arglist(rec.payload.arg_list_type)
+      arg_types = raw_args.map { |ti| canon.call(ti) }
       is_method = rec.kind == :mfunction && rec.payload.this_type != 0
 
       candidates = vars.dup

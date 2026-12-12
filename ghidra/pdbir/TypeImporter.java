@@ -15,10 +15,17 @@ import java.util.*;
  */
 public final class TypeImporter {
 
+    public enum FileGroupingMode {
+        AUTO,
+        ENABLED,
+        DISABLED
+    }
+
     private final Program program;
     private final DataTypeManager dtm;
     private final IrModel.IrRoot ir;
     private final boolean flattenAnonymousStructs;
+    private final boolean groupByFile;
     private final int pointerSize;
     private final CategoryPath rootCat;
 
@@ -37,6 +44,7 @@ public final class TypeImporter {
     public int unionsPadded;
     public int vftablesCreated;
     public int typedefsCreated;
+    public int typesWithSource;
     public int fieldsPlaced;
     public int fieldsFlattened;
     public int fieldsSkipped;
@@ -44,14 +52,28 @@ public final class TypeImporter {
     public int bitfieldsFailed;
 
     public TypeImporter(Program program, IrModel.IrRoot ir, boolean flattenAnonymousStructs) {
+        this(program, ir, flattenAnonymousStructs, FileGroupingMode.AUTO);
+    }
+
+    public TypeImporter(Program program, IrModel.IrRoot ir, boolean flattenAnonymousStructs, FileGroupingMode fileGroupingMode) {
         this.program = program;
         this.dtm = program.getDataTypeManager();
         this.ir = ir;
         this.flattenAnonymousStructs = flattenAnonymousStructs;
+        boolean hasIpiSources = ir.metadata != null && ir.metadata.has_ipi_type_sources;
+        this.groupByFile = switch (fileGroupingMode) {
+            case ENABLED -> true;
+            case DISABLED -> false;
+            case AUTO -> hasIpiSources;
+        };
         this.pointerSize = (ir.metadata != null && ir.metadata.pointer_size > 0)
                 ? ir.metadata.pointer_size
                 : program.getDefaultPointerSize();
         this.rootCat = new CategoryPath("/PDB");
+    }
+
+    public boolean isGroupByFile() {
+        return groupByFile;
     }
 
     public void importAll(TaskMonitor monitor) throws Exception {
@@ -213,7 +235,7 @@ public final class TypeImporter {
                 byteSize = ulen;
             }
         }
-        CategoryPath cat = categoryFor(td.namespace);
+        CategoryPath cat = categoryFor(td.namespace, td.source_file);
         String name = safeDataTypeName(td.short_name, "_anon_enum_0x" + Integer.toHexString(td.id));
         EnumDataType edt = new EnumDataType(cat, name, byteSize, dtm);
         if (td.enumerators != null) {
@@ -233,27 +255,30 @@ public final class TypeImporter {
             }
         }
         DataType added = dtm.addDataType(edt, DataTypeConflictHandler.REPLACE_HANDLER);
+        applyTypeSourceMetadata(added, td);
         resolved.put(td.id, added);
         enumsCreated++;
     }
 
     private void createUnionShell(IrModel.TypeDef td) {
-        CategoryPath cat = categoryFor(td.namespace);
+        CategoryPath cat = categoryFor(td.namespace, td.source_file);
         String name = safeDataTypeName(td.short_name, "_anon_union_0x" + Integer.toHexString(td.id));
         UnionDataType udt = new UnionDataType(cat, name, dtm);
         udt.setPackingEnabled(false);
         DataType added = dtm.addDataType(udt, DataTypeConflictHandler.REPLACE_HANDLER);
+        applyTypeSourceMetadata(added, td);
         resolved.put(td.id, added);
         unionsCreated++;
     }
 
     private void createStructShell(IrModel.TypeDef td) {
-        CategoryPath cat = categoryFor(td.namespace);
+        CategoryPath cat = categoryFor(td.namespace, td.source_file);
         String name = safeDataTypeName(td.short_name, "_anon_struct_0x" + Integer.toHexString(td.id));
         int sz = Math.max(0, td.size);
         StructureDataType sdt = new StructureDataType(cat, name, sz, dtm);
         sdt.setPackingEnabled(false);
         DataType added = dtm.addDataType(sdt, DataTypeConflictHandler.REPLACE_HANDLER);
+        applyTypeSourceMetadata(added, td);
         resolved.put(td.id, added);
         structsCreated++;
 
@@ -917,8 +942,10 @@ public final class TypeImporter {
             }
         }
         fdef.setArguments(params.toArray(new ParameterDefinition[0]));
+        fdef.setVarArgs(def.varargs);
+        boolean isNonStaticMethod = "mfunction".equals(def.kind) && def.this_type_id != null;
         try {
-            String cc = mapCallingConvention(def.calling_convention);
+            String cc = mapCallingConvention(def.calling_convention, isNonStaticMethod);
             if (cc != null) {
                 fdef.setCallingConvention(cc);
             }
@@ -927,10 +954,28 @@ public final class TypeImporter {
         return fdef;
     }
 
+    public String getDefaultCallingConventionName() {
+        return program.getCompilerSpec().getDefaultCallingConvention().getName();
+    }
+
     public String mapCallingConvention(String cvConv) {
+        return mapCallingConvention(cvConv, false);
+    }
+
+    public String mapCallingConvention(String cvConv, boolean isNonStaticMethod) {
         CompilerSpec spec = program.getCompilerSpec();
         String defaultName = spec.getDefaultCallingConvention().getName();
+        boolean isX86 = ir.metadata != null && "x86".equalsIgnoreCase(ir.metadata.machine);
+        if (!isX86 && isNonStaticMethod && spec.getCallingConvention("__thiscall") != null) {
+            if (cvConv == null || cvConv.isEmpty() || "near_c".equals(cvConv)
+                    || "thiscall".equals(cvConv) || "ppccall".equals(cvConv)) {
+                return "__thiscall";
+            }
+        }
         if (cvConv == null || cvConv.isEmpty()) {
+            if (isNonStaticMethod && spec.getCallingConvention("__thiscall") != null) {
+                return "__thiscall";
+            }
             return defaultName;
         }
         if ("thiscall".equals(cvConv) && spec.getCallingConvention("__thiscall") != null) {
@@ -944,6 +989,9 @@ public final class TypeImporter {
         }
         if ("near_c".equals(cvConv) && spec.getCallingConvention("__cdecl") != null) {
             return "__cdecl";
+        }
+        if ("vectorcall".equals(cvConv) && spec.getCallingConvention("__vectorcall") != null) {
+            return "__vectorcall";
         }
         return defaultName;
     }
@@ -1004,8 +1052,37 @@ public final class TypeImporter {
         };
     }
 
+    private void applyTypeSourceMetadata(DataType dt, IrModel.TypeDef td) {
+        if (dt == null || td.source_file == null || td.source_file.isEmpty()) {
+            return;
+        }
+        typesWithSource++;
+        String desc;
+        if ("method_c13".equals(td.source_origin)) {
+            desc = "Inferred from " + td.source_file;
+        } else if (td.source_line != null && td.source_line > 0) {
+            desc = "Defined in " + td.source_file + ":" + td.source_line;
+        } else {
+            desc = "Defined in " + td.source_file;
+        }
+        try {
+            dt.setDescription(desc);
+        } catch (Exception ignored) {
+        }
+    }
+
     private CategoryPath categoryFor(List<String> namespace) {
+        return categoryFor(namespace, null);
+    }
+
+    private CategoryPath categoryFor(List<String> namespace, String sourceFile) {
         CategoryPath cat = rootCat;
+        if (groupByFile && sourceFile != null && !sourceFile.isEmpty()) {
+            String fileFolder = extractFileFolderName(sourceFile);
+            if (fileFolder != null && !fileFolder.isEmpty()) {
+                cat = new CategoryPath(cat, fileFolder);
+            }
+        }
         if (namespace != null) {
             for (String part : namespace) {
                 String clean = sanitizeComponentName(part);
@@ -1015,6 +1092,20 @@ public final class TypeImporter {
             }
         }
         return cat;
+    }
+
+    private static String extractFileFolderName(String rawPath) {
+        if (rawPath == null || rawPath.isEmpty()) {
+            return null;
+        }
+        String normalized = rawPath.replace('\\', '/').trim();
+        while (normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+        int slash = normalized.lastIndexOf('/');
+        String base = slash >= 0 ? normalized.substring(slash + 1) : normalized;
+        String clean = sanitizeComponentName(base);
+        return clean.isEmpty() ? null : clean;
     }
 
     private String safeDataTypeName(String raw, String fallback) {

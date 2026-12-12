@@ -1,5 +1,6 @@
 package pdbir;
 
+import ghidra.program.database.data.DataTypeUtilities;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.data.Structure;
@@ -8,9 +9,11 @@ import ghidra.program.model.data.DataUtilities;
 import ghidra.program.model.data.DataUtilities.ClearDataMode;
 import ghidra.program.model.data.FunctionDefinition;
 import ghidra.program.model.data.ParameterDefinition;
+import ghidra.program.model.data.Pointer;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Function.FunctionUpdateType;
 import ghidra.program.model.listing.FunctionManager;
+import ghidra.program.model.listing.GhidraClass;
 import ghidra.program.model.listing.ParameterImpl;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.listing.ReturnParameterImpl;
@@ -46,6 +49,8 @@ public final class SymbolImporter {
     public int functionsCreated;
     public int functionsUpdated;
     public int functionsTyped;
+    public int functionsThiscall;
+    public int functionsVarArgs;
     public int functionsSkipped;
     public int thunksImported;
     public int thunksSkipped;
@@ -212,11 +217,38 @@ public final class SymbolImporter {
                 params.add(new ParameterImpl(pname, ptype, program, SourceType.IMPORTED));
             }
 
-            String cc = types.mapCallingConvention(null);
+            String cc = types.getDefaultCallingConventionName();
             if (fdef.getCallingConventionName() != null && !fdef.getCallingConventionName().isEmpty()) {
                 cc = fdef.getCallingConventionName();
             }
-            fn.updateFunction(cc, retVar, params, FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true, SourceType.IMPORTED);
+
+            List<Variable> finalParams = params;
+            String finalCc = cc;
+            boolean usedThiscall = false;
+            if ("__thiscall".equals(cc) && hasThis) {
+                DataType origThisDt = sigArgs[0].getDataType();
+                DataType origThisBase = (origThisDt instanceof Pointer ptr) ? ptr.getDataType() : null;
+                boolean matchesClassStruct = false;
+                if (fn.getParentNamespace() instanceof GhidraClass gc && origThisBase instanceof Structure) {
+                    Structure found = DataTypeUtilities.findExistingClassStruct(program.getDataTypeManager(), gc);
+                    matchesClassStruct = origThisBase.equals(found);
+                }
+                if (matchesClassStruct) {
+                    finalParams = params.subList(1, params.size());
+                    usedThiscall = true;
+                } else {
+                    finalCc = types.getDefaultCallingConventionName();
+                }
+            }
+
+            fn.updateFunction(finalCc, retVar, finalParams, FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true, SourceType.IMPORTED);
+            if (usedThiscall) {
+                functionsThiscall++;
+            }
+            if (fdef.hasVarArgs()) {
+                fn.setVarArgs(true);
+                functionsVarArgs++;
+            }
             functionsTyped++;
         } catch (Exception ignored) {
         }

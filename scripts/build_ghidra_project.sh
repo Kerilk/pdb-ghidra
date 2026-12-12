@@ -9,11 +9,13 @@ Creates a Ghidra project from a binary (e.g. XEX/PE) and injects repaired PDB in
 via ImportPdbIr.java.
 
 Options:
-  --analyze       Run Ghidra auto-analysis after PDB import (default: -noanalysis)
-  --no-lines      Skip C13 source/line map import
-  --no-flatten    Disable flattening of anonymous nested structs inside parent structs
-  --ir-out PATH   Keep exported IR JSON at PATH instead of a temporary file
-  -h, --help      Show this help
+  --analyze           Run Ghidra auto-analysis after PDB import (default: -noanalysis)
+  --no-lines          Skip C13 source/line map import
+  --no-flatten        Disable flattening of anonymous nested structs inside parent structs
+  --group-by-file     Place types in folders named after their defining header/source file (including extension)
+  --no-group-by-file  Disable file-based folders even on modern IPI PDBs
+  --ir-out PATH       Keep exported IR JSON at PATH instead of a temporary file
+  -h, --help          Show this help
 
 Environment:
   GHIDRA_HOME     Ghidra installation directory (default: ~/tools/ghidra)
@@ -35,16 +37,19 @@ shift 4
 ANALYZE=0
 NO_LINES=0
 NO_FLATTEN=0
+GROUP_BY_FILE=""
 IR_OUT=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --analyze)    ANALYZE=1; shift ;;
-    --no-lines)   NO_LINES=1; shift ;;
-    --no-flatten) NO_FLATTEN=1; shift ;;
-    --ir-out)     IR_OUT="$2"; shift 2 ;;
-    -h|--help)    usage; exit 0 ;;
-    *)            echo "Unknown option: $1" >&2; exit 1 ;;
+    --analyze)          ANALYZE=1; shift ;;
+    --no-lines)         NO_LINES=1; shift ;;
+    --no-flatten)       NO_FLATTEN=1; shift ;;
+    --group-by-file)    GROUP_BY_FILE="--group-by-file"; shift ;;
+    --no-group-by-file) GROUP_BY_FILE="--no-group-by-file"; shift ;;
+    --ir-out)           IR_OUT="$2"; shift 2 ;;
+    -h|--help)          usage; exit 0 ;;
+    *)                  echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
 
@@ -91,6 +96,7 @@ mkdir -p "$PROJECT_DIR"
 POST_ARGS=("ImportPdbIr.java" "$IR_PATH")
 [[ "$NO_LINES" -eq 1 ]] && POST_ARGS+=(--no-lines)
 [[ "$NO_FLATTEN" -eq 1 ]] && POST_ARGS+=(--no-flatten-anon)
+[[ -n "$GROUP_BY_FILE" ]] && POST_ARGS+=("$GROUP_BY_FILE")
 
 HEADLESS_ARGS=(
   "$PROJECT_DIR" "$PROJECT_NAME"

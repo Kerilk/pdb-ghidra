@@ -43,6 +43,7 @@ class TestExporter < Minitest::Test
   FakeDbiStream = Struct.new(:header)
   FakeNumeric = Struct.new(:value)
   FakePtrAttrs = Struct.new(:pointer_mode, :size)
+  FakePointerPayload = Struct.new(:attributes, :pointee_type, :size, :const?, :volatile?)
   FakeModifier = Struct.new(:modified_type, :const?, :volatile?)
   FakeTypeProps = Struct.new(:fwdref?, :has_unique_name?)
   FakeClassPayload = Struct.new(:member_count, :property, :field_list, :vtable_shape, :byte_size, :name, :unique_name) do
@@ -56,7 +57,16 @@ class TestExporter < Minitest::Test
   FakeBitFieldPayload = Struct.new(:underlying_type, :length, :position)
   FakeFieldList = Struct.new(:entries)
   FakeProcPayload = Struct.new(:return_type, :calling_convention, :arg_list_type)
+  FakeMFuncPayload = Struct.new(:return_type, :class_type, :this_type, :calling_convention, :this_pointer_adjustment, :arg_list_type)
   FakeArgList = Struct.new(:arg_types)
+  FakeUdtModSrcLine = Struct.new(:udt_type, :file_id_or_mod, :source_file_id, :line_number)
+  FakeUdtSrcLine = Struct.new(:udt_type, :source_file_id, :line_number)
+  FakeStringId = Struct.new(:substrings_id, :text)
+  FakeFragHeader = Struct.new(:reloc_segment, :reloc_offset, :code_size)
+  FakeBlockHeader = Struct.new(:file_checksum_offset)
+  FakeBlock = Struct.new(:header, :lines)
+  FakeLineFrag = Struct.new(:header, :blocks)
+  FakeChecksum = Struct.new(:file_name_offset, :hash_type, :checksum_hex)
   FakeSymStream = Struct.new(:records, :publics)
   FakeTypeRec = Struct.new(:type_index, :kind, :payload)
   FakeSymRec = Struct.new(:kind, :payload)
@@ -272,5 +282,241 @@ class TestExporter < Minitest::Test
     assert_equal "struct", outer[:kind]
     assert_equal false, outer[:anonymous]
     assert_equal "Outer", outer[:short_name]
+  end
+
+  def test_varargs_detection_on_procedure_and_mfunction
+    cls_ti = 0x1020
+    fl_cls = 0x1021
+    proc_ti = 0x1022
+    mfn_ti = 0x1023
+    args_proc = 0x1024
+    args_mfn = 0x1025
+    this_ptr = 0x1026
+
+    tpi_map = {
+      cls_ti    => FakeTypeRec.new(cls_ti, :class, FakeClassPayload.new(0, FakeTypeProps.new(false, false), fl_cls, 0, FakeNumeric.new(4), "Logger", nil)),
+      this_ptr  => FakeTypeRec.new(this_ptr, :pointer, FakePointerPayload.new(FakePtrAttrs.new(:vanilla, 4), cls_ti, 4, false, false)),
+      proc_ti   => FakeTypeRec.new(proc_ti, :procedure, FakeProcPayload.new(0x03, :near_c, args_proc)),
+      mfn_ti    => FakeTypeRec.new(mfn_ti, :mfunction, FakeMFuncPayload.new(0x03, cls_ti, this_ptr, :near_c, 0, args_mfn)),
+      args_proc => FakeTypeRec.new(args_proc, :arglist, FakeArgList.new([0x74, 0])),
+      args_mfn  => FakeTypeRec.new(args_mfn, :arglist, FakeArgList.new([0x74, 0x75, 0]))
+    }
+
+    tpi = Object.new
+    tpi.define_singleton_method(:records) { tpi_map.values }
+    tpi.define_singleton_method(:[]) { |id| tpi_map[id] }
+
+    gproc = PDB::CodeView::SymbolPayloads::Proc32.new
+    gproc.name = "log_printf"
+    gproc.segment = 1
+    gproc.offset = 0x100
+    gproc.code_size = 0x20
+    gproc.type_index = proc_ti
+
+    param_fmt = PDB::CodeView::SymbolPayloads::Register.new
+    param_fmt.name = "level"
+    param_fmt.type_index = 0x74
+    param_fmt.register = 4
+
+    mod = Object.new
+    mod.define_singleton_method(:symbols) do
+      [
+        FakeSymRec.new(:s_gproc32, gproc),
+        FakeSymRec.new(:s_register, param_fmt),
+        FakeSymRec.new(:s_end, nil)
+      ]
+    end
+    mod.define_singleton_method(:file_checksums) { nil }
+    mod.define_singleton_method(:line_fragments) { [] }
+
+    fake_pdb = Object.new
+    fake_pdb.define_singleton_method(:resolver) { FakeResolver.new(tpi_map, { fl_cls => [] }) }
+    fake_pdb.define_singleton_method(:tpi_stream) { tpi }
+    fake_pdb.define_singleton_method(:dbi_stream) { FakeDbiStream.new(FakeDbiHeader.new(:powerpc_x360)) }
+    fake_pdb.define_singleton_method(:info_stream) { FakeInfoStream.new(FakeInfoHeader.new(FakeGuid.new("0000"), 1)) }
+    fake_pdb.define_singleton_method(:symbol_records) { FakeSymStream.new([], []) }
+    fake_pdb.define_singleton_method(:load_all_modules!) { { 0 => mod } }
+    fake_pdb.define_singleton_method(:names) { nil }
+    fake_pdb.define_singleton_method(:omap_from_src) { nil }
+
+    ir, = PdbGhidra::Exporter.new(fake_pdb, include_lines: false).build_ir
+    proc_def = ir[:types].find { |t| t[:id] == proc_ti }
+    mfn_def = ir[:types].find { |t| t[:id] == mfn_ti }
+    assert_equal true, proc_def[:varargs]
+    assert_equal [0x74], proc_def[:arg_type_ids]
+    assert_equal true, mfn_def[:varargs]
+    assert_equal [0x74, 0x75], mfn_def[:arg_type_ids]
+
+    fn = ir[:functions].first
+    assert_equal 1, fn[:params].size
+    assert_equal "level", fn[:params].first[:name]
+  end
+
+  def test_ipi_type_sources_are_authoritative
+    s1_ti = 0x1030
+    s2_ti = 0x1031
+    fl1 = 0x1032
+    fl2 = 0x1033
+    str_ti = 0x1034
+
+    tpi_map = {
+      s1_ti => FakeTypeRec.new(s1_ti, :structure, FakeClassPayload.new(0, FakeTypeProps.new(false, false), fl1, 0, FakeNumeric.new(4), "Alpha", nil)),
+      s2_ti => FakeTypeRec.new(s2_ti, :enum, FakeEnumPayload.new(0, FakeTypeProps.new(false, false), 0x74, fl2, "BetaEnum", nil))
+    }
+    tpi = Object.new
+    tpi.define_singleton_method(:records) { tpi_map.values }
+    tpi.define_singleton_method(:[]) { |id| tpi_map[id] }
+
+    ipi_map = {
+      str_ti => FakeTypeRec.new(str_ti, :string_id, FakeStringId.new(0, "include\\beta.hpp")),
+      0x1035 => FakeTypeRec.new(0x1035, :udt_mod_src_line, FakeUdtModSrcLine.new(s1_ti, 1, 10, 42)),
+      0x1036 => FakeTypeRec.new(0x1036, :udt_src_line, FakeUdtSrcLine.new(s2_ti, str_ti, 99))
+    }
+    ipi = Object.new
+    ipi.define_singleton_method(:records) { ipi_map.values }
+    ipi.define_singleton_method(:[]) { |id| ipi_map[id] }
+
+    names = Object.new
+    names.define_singleton_method(:string_at) { |off| off == 10 ? "src\\alpha.h" : nil }
+
+    fake_pdb = Object.new
+    fake_pdb.define_singleton_method(:resolver) { FakeResolver.new(tpi_map, { fl1 => [], fl2 => [] }) }
+    fake_pdb.define_singleton_method(:tpi_stream) { tpi }
+    fake_pdb.define_singleton_method(:ipi_stream) { ipi }
+    fake_pdb.define_singleton_method(:dbi_stream) { FakeDbiStream.new(FakeDbiHeader.new(:amd64)) }
+    fake_pdb.define_singleton_method(:info_stream) { FakeInfoStream.new(FakeInfoHeader.new(FakeGuid.new("0000"), 1)) }
+    fake_pdb.define_singleton_method(:symbol_records) { FakeSymStream.new([], []) }
+    fake_pdb.define_singleton_method(:load_all_modules!) { {} }
+    fake_pdb.define_singleton_method(:names) { names }
+    fake_pdb.define_singleton_method(:omap_from_src) { nil }
+
+    ir, stats = PdbGhidra::Exporter.new(fake_pdb, include_lines: false).build_ir
+    assert_equal true, ir[:metadata][:has_ipi_type_sources]
+    assert_equal 2, stats[:type_sources]
+
+    t1 = ir[:types].find { |t| t[:id] == s1_ti }
+    t2 = ir[:types].find { |t| t[:id] == s2_ti }
+    assert_equal "src\\alpha.h", t1[:source_file]
+    assert_equal 42, t1[:source_line]
+    assert_equal "ipi", t1[:source_origin]
+    assert_equal "include\\beta.hpp", t2[:source_file]
+    assert_equal 99, t2[:source_line]
+    assert_equal "ipi", t2[:source_origin]
+  end
+
+  def test_c13_method_fallback_prefers_header_over_cpp
+    cls_ti = 0x1040
+    fl_cls = 0x1041
+    mfn_ti = 0x1042
+    args_ti = 0x1043
+
+    tpi_map = {
+      cls_ti  => FakeTypeRec.new(cls_ti, :class, FakeClassPayload.new(0, FakeTypeProps.new(false, false), fl_cls, 0, FakeNumeric.new(4), "Widget", nil)),
+      mfn_ti  => FakeTypeRec.new(mfn_ti, :mfunction, FakeMFuncPayload.new(0x03, cls_ti, 0, :near_c, 0, args_ti)),
+      args_ti => FakeTypeRec.new(args_ti, :arglist, FakeArgList.new([]))
+    }
+    tpi = Object.new
+    tpi.define_singleton_method(:records) { tpi_map.values }
+    tpi.define_singleton_method(:[]) { |id| tpi_map[id] }
+
+    p_hdr = PDB::CodeView::SymbolPayloads::Proc32.new
+    p_hdr.name = "Widget::InlineGet"
+    p_hdr.segment = 1
+    p_hdr.offset = 0x10
+    p_hdr.code_size = 8
+    p_hdr.type_index = mfn_ti
+
+    p_cpp = PDB::CodeView::SymbolPayloads::Proc32.new
+    p_cpp.name = "Widget::Update"
+    p_cpp.segment = 1
+    p_cpp.offset = 0x20
+    p_cpp.code_size = 16
+    p_cpp.type_index = mfn_ti
+
+    p_cpp2 = PDB::CodeView::SymbolPayloads::Proc32.new
+    p_cpp2.name = "Widget::Render"
+    p_cpp2.segment = 1
+    p_cpp2.offset = 0x30
+    p_cpp2.code_size = 16
+    p_cpp2.type_index = mfn_ti
+
+    checksums = Object.new
+    checksums.define_singleton_method(:at_offset) do |off|
+      off == 0 ? FakeChecksum.new(100, :none, nil) : FakeChecksum.new(200, :none, nil)
+    end
+    names = Object.new
+    names.define_singleton_method(:string_at) do |off|
+      off == 100 ? "inc\\Widget.h" : "src\\Widget.cpp"
+    end
+
+    frags = [
+      FakeLineFrag.new(FakeFragHeader.new(1, 0x10, 8), [FakeBlock.new(FakeBlockHeader.new(0), [])]),
+      FakeLineFrag.new(FakeFragHeader.new(1, 0x20, 16), [FakeBlock.new(FakeBlockHeader.new(1), [])]),
+      FakeLineFrag.new(FakeFragHeader.new(1, 0x30, 16), [FakeBlock.new(FakeBlockHeader.new(1), [])])
+    ]
+
+    mod = Object.new
+    mod.define_singleton_method(:symbols) do
+      [
+        FakeSymRec.new(:s_gproc32, p_hdr), FakeSymRec.new(:s_end, nil),
+        FakeSymRec.new(:s_gproc32, p_cpp), FakeSymRec.new(:s_end, nil),
+        FakeSymRec.new(:s_gproc32, p_cpp2), FakeSymRec.new(:s_end, nil)
+      ]
+    end
+    mod.define_singleton_method(:file_checksums) { checksums }
+    mod.define_singleton_method(:line_fragments) { frags }
+
+    fake_pdb = Object.new
+    fake_pdb.define_singleton_method(:resolver) { FakeResolver.new(tpi_map, { fl_cls => [] }) }
+    fake_pdb.define_singleton_method(:tpi_stream) { tpi }
+    fake_pdb.define_singleton_method(:dbi_stream) { FakeDbiStream.new(FakeDbiHeader.new(:powerpc_x360)) }
+    fake_pdb.define_singleton_method(:info_stream) { FakeInfoStream.new(FakeInfoHeader.new(FakeGuid.new("0000"), 1)) }
+    fake_pdb.define_singleton_method(:symbol_records) { FakeSymStream.new([], []) }
+    fake_pdb.define_singleton_method(:load_all_modules!) { { 0 => mod } }
+    fake_pdb.define_singleton_method(:names) { names }
+    fake_pdb.define_singleton_method(:omap_from_src) { nil }
+
+    ir, stats = PdbGhidra::Exporter.new(fake_pdb, include_lines: false).build_ir
+    assert_equal false, ir[:metadata][:has_ipi_type_sources]
+    assert_equal 1, stats[:type_sources]
+
+    cls = ir[:types].find { |t| t[:id] == cls_ti }
+    assert_equal "inc\\Widget.h", cls[:source_file]
+    assert_nil cls[:source_line]
+    assert_equal "method_c13", cls[:source_origin]
+  end
+
+  def test_virtual_base_class_exports_vtable_index
+    base_ti = 0x1050
+    derived_ti = 0x1051
+    fl_base = 0x1052
+    fl_derived = 0x1053
+
+    vbase = PDB::CodeView::FieldList::VirtualBaseClass.new
+    vbase.base_type = base_ti
+    vbase.vbptr_offset = FakeNumeric.new(8)
+    vbase.vtable_index = FakeNumeric.new(2)
+
+    tpi_map = {
+      base_ti    => FakeTypeRec.new(base_ti, :class, FakeClassPayload.new(0, FakeTypeProps.new(false, false), fl_base, 0, FakeNumeric.new(4), "VBase", nil)),
+      derived_ti => FakeTypeRec.new(derived_ti, :class, FakeClassPayload.new(1, FakeTypeProps.new(false, false), fl_derived, 0, FakeNumeric.new(16), "Derived", nil))
+    }
+    tpi = Object.new
+    tpi.define_singleton_method(:records) { tpi_map.values }
+    tpi.define_singleton_method(:[]) { |id| tpi_map[id] }
+
+    fake_pdb = Object.new
+    fake_pdb.define_singleton_method(:resolver) { FakeResolver.new(tpi_map, { fl_base => [], fl_derived => [vbase] }) }
+    fake_pdb.define_singleton_method(:tpi_stream) { tpi }
+    fake_pdb.define_singleton_method(:dbi_stream) { FakeDbiStream.new(FakeDbiHeader.new(:amd64)) }
+    fake_pdb.define_singleton_method(:info_stream) { FakeInfoStream.new(FakeInfoHeader.new(FakeGuid.new("0000"), 1)) }
+    fake_pdb.define_singleton_method(:symbol_records) { FakeSymStream.new([], []) }
+    fake_pdb.define_singleton_method(:load_all_modules!) { {} }
+    fake_pdb.define_singleton_method(:names) { nil }
+    fake_pdb.define_singleton_method(:omap_from_src) { nil }
+
+    ir, = PdbGhidra::Exporter.new(fake_pdb, include_lines: false).build_ir
+    derived = ir[:types].find { |t| t[:id] == derived_ti }
+    assert_equal [{ type_id: base_ti, vbptr_offset: 8, vbtable_index: 2, virtual: true }], derived[:bases]
   end
 end

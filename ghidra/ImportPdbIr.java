@@ -25,6 +25,7 @@ public class ImportPdbIr extends GhidraScript {
         File irFile = null;
         boolean importLines = true;
         boolean flattenAnon = true;
+        TypeImporter.FileGroupingMode fileGroupingMode = TypeImporter.FileGroupingMode.AUTO;
 
         String[] args = getScriptArgs();
         if (args != null) {
@@ -33,6 +34,10 @@ public class ImportPdbIr extends GhidraScript {
                     importLines = false;
                 } else if ("--no-flatten-anon".equals(arg)) {
                     flattenAnon = false;
+                } else if ("--group-by-file".equals(arg)) {
+                    fileGroupingMode = TypeImporter.FileGroupingMode.ENABLED;
+                } else if ("--no-group-by-file".equals(arg)) {
+                    fileGroupingMode = TypeImporter.FileGroupingMode.DISABLED;
                 } else if (arg != null && !arg.startsWith("-") && irFile == null) {
                     irFile = new File(arg);
                 }
@@ -57,7 +62,7 @@ public class ImportPdbIr extends GhidraScript {
         }
 
         long tParse = System.nanoTime();
-        TypeImporter typeImporter = new TypeImporter(currentProgram, ir, flattenAnon);
+        TypeImporter typeImporter = new TypeImporter(currentProgram, ir, flattenAnon, fileGroupingMode);
         typeImporter.importAll(monitor);
 
         SymbolImporter symbolImporter = new SymbolImporter(currentProgram, ir, typeImporter);
@@ -70,9 +75,9 @@ public class ImportPdbIr extends GhidraScript {
         long tEnd = System.nanoTime();
 
         println(String.format(Locale.ROOT,
-                "ImportPdbIr finished in %.2fs (JSON %.2fs): enums=%d structs=%d unions=%d (anonSynth=%d padded=%d) vftables=%d typedefs=%d | "
+                "ImportPdbIr finished in %.2fs (JSON %.2fs): enums=%d structs=%d unions=%d (anonSynth=%d padded=%d) vftables=%d typedefs=%d typeSources=%d groupByFile=%s | "
                         + "fields(placed=%d flattened=%d skipped=%d) bitfields(placed=%d failed=%d) | "
-                        + "funcs(created=%d updated=%d typed=%d skipped=%d) thunks=%d | "
+                        + "funcs(created=%d updated=%d typed=%d thiscall=%d varargs=%d skipped=%d) thunks=%d | "
                         + "globals(labeled=%d typed=%d skipped=%d) publics=%d vftablesTyped=%d | "
                         + "files=%d lines(added=%d skipped=%d)",
                 (tEnd - t0) / 1e9,
@@ -84,6 +89,8 @@ public class ImportPdbIr extends GhidraScript {
                 typeImporter.unionsPadded,
                 typeImporter.vftablesCreated,
                 typeImporter.typedefsCreated,
+                typeImporter.typesWithSource,
+                typeImporter.isGroupByFile(),
                 typeImporter.fieldsPlaced,
                 typeImporter.fieldsFlattened,
                 typeImporter.fieldsSkipped,
@@ -92,6 +99,8 @@ public class ImportPdbIr extends GhidraScript {
                 symbolImporter.functionsCreated,
                 symbolImporter.functionsUpdated,
                 symbolImporter.functionsTyped,
+                symbolImporter.functionsThiscall,
+                symbolImporter.functionsVarArgs,
                 symbolImporter.functionsSkipped,
                 symbolImporter.thunksImported,
                 symbolImporter.globalsLabeled,
