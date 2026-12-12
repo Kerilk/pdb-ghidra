@@ -1,0 +1,524 @@
+# Xbox 360 Xenon VMX128 extension (128 vector registers + custom OP=4/5/6/31 opcodes)
+
+define register offset=0x4400 size=16 [
+	v32  v33  v34  v35  v36  v37  v38  v39  v40  v41  v42  v43  v44  v45  v46  v47
+	v48  v49  v50  v51  v52  v53  v54  v55  v56  v57  v58  v59  v60  v61  v62  v63
+	v64  v65  v66  v67  v68  v69  v70  v71  v72  v73  v74  v75  v76  v77  v78  v79
+	v80  v81  v82  v83  v84  v85  v86  v87  v88  v89  v90  v91  v92  v93  v94  v95
+	v96  v97  v98  v99  v100 v101 v102 v103 v104 v105 v106 v107 v108 v109 v110 v111
+	v112 v113 v114 v115 v116 v117 v118 v119 v120 v121 v122 v123 v124 v125 v126 v127
+];
+
+# Token fields from vmx128_tokens.sinc are injected into ppc_common.sinc's instr(32) token during SLEIGH build.
+attach variables [ VX128_VD_32 VX128_VA_32 VX128_VB_32 ] [
+	v32 v33 v34 v35 v36 v37 v38 v39 v40 v41 v42 v43 v44 v45 v46 v47
+	v48 v49 v50 v51 v52 v53 v54 v55 v56 v57 v58 v59 v60 v61 v62 v63
+];
+attach variables [ VX128_VD_64 VX128_VA_64 VX128_VB_64 ] [
+	v64 v65 v66 v67 v68 v69 v70 v71 v72 v73 v74 v75 v76 v77 v78 v79
+	v80 v81 v82 v83 v84 v85 v86 v87 v88 v89 v90 v91 v92 v93 v94 v95
+];
+attach variables [ VX128_VD_96 VX128_VA_96 VX128_VB_96 ] [
+	v96  v97  v98  v99  v100 v101 v102 v103 v104 v105 v106 v107 v108 v109 v110 v111
+	v112 v113 v114 v115 v116 v117 v118 v119 v120 v121 v122 v123 v124 v125 v126 v127
+];
+
+attach names VX128_VC_N [ v0 v1 v2 v3 v4 v5 v6 v7 ];
+attach variables VX128_VC_R [ vs32 vs33 vs34 vs35 vs36 vs37 vs38 vs39 ];
+
+VD128: vrD         is VX128_VDH=0 & vrD         { export vrD; }
+VD128: VX128_VD_32 is VX128_VDH=1 & VX128_VD_32 { export VX128_VD_32; }
+VD128: VX128_VD_64 is VX128_VDH=2 & VX128_VD_64 { export VX128_VD_64; }
+VD128: VX128_VD_96 is VX128_VDH=3 & VX128_VD_96 { export VX128_VD_96; }
+
+VA128: vrA         is VX128_VAH=0 & VX128_VAH2=0 & vrA         { export vrA; }
+VA128: VX128_VA_32 is VX128_VAH=1 & VX128_VAH2=0 & VX128_VA_32 { export VX128_VA_32; }
+VA128: VX128_VA_64 is VX128_VAH=0 & VX128_VAH2=1 & VX128_VA_64 { export VX128_VA_64; }
+VA128: VX128_VA_96 is VX128_VAH=1 & VX128_VAH2=1 & VX128_VA_96 { export VX128_VA_96; }
+
+VB128: vrB         is VX128_VBH=0 & vrB         { export vrB; }
+VB128: VX128_VB_32 is VX128_VBH=1 & VX128_VB_32 { export VX128_VB_32; }
+VB128: VX128_VB_64 is VX128_VBH=2 & VX128_VB_64 { export VX128_VB_64; }
+VB128: VX128_VB_96 is VX128_VBH=3 & VX128_VB_96 { export VX128_VB_96; }
+
+VC128: VX128_VC_N  is VX128_VC_N & VX128_VC_R   { export VX128_VC_R; }
+
+define pcodeop vmx_lvsl;
+define pcodeop vmx_lvsr;
+define pcodeop vmx_lvewx;
+define pcodeop vmx_stvewx;
+define pcodeop vmx_lvlx;
+define pcodeop vmx_lvrx;
+define pcodeop vmx_stvlx;
+define pcodeop vmx_stvrx;
+
+define pcodeop vmx_vaddfp;
+define pcodeop vmx_vsubfp;
+define pcodeop vmx_vmulfp;
+define pcodeop vmx_vmaddfp;
+define pcodeop vmx_vmaddcfp;
+define pcodeop vmx_vnmsubfp;
+define pcodeop vmx_vmsum3fp;
+define pcodeop vmx_vmsum4fp;
+define pcodeop vmx_vmaxfp;
+define pcodeop vmx_vminfp;
+define pcodeop vmx_vperm;
+define pcodeop vmx_vpermwi;
+define pcodeop vmx_vsel;
+define pcodeop vmx_vsldoi;
+define pcodeop vmx_vslo;
+define pcodeop vmx_vsro;
+define pcodeop vmx_vmrghw;
+define pcodeop vmx_vmrglw;
+define pcodeop vmx_vrlw;
+define pcodeop vmx_vslw;
+define pcodeop vmx_vsraw;
+define pcodeop vmx_vsrw;
+define pcodeop vmx_vupkhsb;
+define pcodeop vmx_vupklsb;
+define pcodeop vmx_vpkshss;
+define pcodeop vmx_vpkshus;
+define pcodeop vmx_vpkswss;
+define pcodeop vmx_vpkswus;
+define pcodeop vmx_vpkuhum;
+define pcodeop vmx_vpkuhus;
+define pcodeop vmx_vpkuwum;
+define pcodeop vmx_vpkuwus;
+define pcodeop vmx_vpkd3d;
+define pcodeop vmx_vupkd3d;
+define pcodeop vmx_vrlimi;
+define pcodeop vmx_vcfpsxws;
+define pcodeop vmx_vcfpuxws;
+define pcodeop vmx_vcsxwfp;
+define pcodeop vmx_vcuxwfp;
+define pcodeop vmx_vrefp;
+define pcodeop vmx_vrsqrtefp;
+define pcodeop vmx_vexptefp;
+define pcodeop vmx_vlogefp;
+define pcodeop vmx_vrfim;
+define pcodeop vmx_vrfin;
+define pcodeop vmx_vrfip;
+define pcodeop vmx_vrfiz;
+define pcodeop vmx_vspltw;
+define pcodeop vmx_vspltisw;
+define pcodeop vmx_vcmpeqfp;
+define pcodeop vmx_vcmpgefp;
+define pcodeop vmx_vcmpgtfp;
+define pcodeop vmx_vcmpbfp;
+define pcodeop vmx_vcmpequw;
+define pcodeop vmx_vcmp_cr6;
+
+# Cache / unaligned vector memory helpers (OP=31)
+# dcbz / dcbzl (128-byte dcbz128 on Xenon) are already defined in ppc_embedded.sinc.
+
+:lvlx vrD,RA_OR_ZERO,B is OP=31 & vrD & RA_OR_ZERO & B & XOP_1_10=519 & BIT_0=0 {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	vrD = vmx_lvlx(*[ram]:16 ea, raw_ea);
+}
+
+:lvlxl vrD,RA_OR_ZERO,B is OP=31 & vrD & RA_OR_ZERO & B & XOP_1_10=775 & BIT_0=0 {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	vrD = vmx_lvlx(*[ram]:16 ea, raw_ea);
+}
+
+:lvrx vrD,RA_OR_ZERO,B is OP=31 & vrD & RA_OR_ZERO & B & XOP_1_10=551 & BIT_0=0 {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	vrD = vmx_lvrx(*[ram]:16 ea, raw_ea);
+}
+
+:lvrxl vrD,RA_OR_ZERO,B is OP=31 & vrD & RA_OR_ZERO & B & XOP_1_10=807 & BIT_0=0 {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	vrD = vmx_lvrx(*[ram]:16 ea, raw_ea);
+}
+
+:stvlx vrS,RA_OR_ZERO,B is OP=31 & vrS & RA_OR_ZERO & B & XOP_1_10=647 & BIT_0=0 {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	*[ram]:16 ea = vmx_stvlx(*[ram]:16 ea, vrS, raw_ea);
+}
+
+:stvlxl vrS,RA_OR_ZERO,B is OP=31 & vrS & RA_OR_ZERO & B & XOP_1_10=903 & BIT_0=0 {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	*[ram]:16 ea = vmx_stvlx(*[ram]:16 ea, vrS, raw_ea);
+}
+
+:stvrx vrS,RA_OR_ZERO,B is OP=31 & vrS & RA_OR_ZERO & B & XOP_1_10=679 & BIT_0=0 {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	*[ram]:16 ea = vmx_stvrx(*[ram]:16 ea, vrS, raw_ea);
+}
+
+:stvrxl vrS,RA_OR_ZERO,B is OP=31 & vrS & RA_OR_ZERO & B & XOP_1_10=935 & BIT_0=0 {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	*[ram]:16 ea = vmx_stvrx(*[ram]:16 ea, vrS, raw_ea);
+}
+
+:ldarx D,RA_OR_ZERO,B is OP=31 & D & RA_OR_ZERO & B & XOP_1_10=84 & BIT_0=0 {
+	local ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	D = *[ram]:8 ea;
+}
+
+# OP=4 VX128_1 Vector Memory & Permute Shift Instructions
+:lvsl128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x00 & VD128 & RA_OR_ZERO & B {
+	local ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	VD128 = vmx_lvsl(ea);
+}
+
+:lvsr128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x04 & VD128 & RA_OR_ZERO & B {
+	local ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	VD128 = vmx_lvsr(ea);
+}
+
+:lvewx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x08 & VD128 & RA_OR_ZERO & B {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffffc;
+	VD128 = vmx_lvewx(*[ram]:4 ea, raw_ea);
+}
+
+:lvx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x0c & VD128 & RA_OR_ZERO & B {
+	local ea:$(REGISTER_SIZE) = (RA_OR_ZERO + B) & 0xfffffffffffffff0;
+	VD128 = *[ram]:16 ea;
+}
+
+:stvewx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x18 & VD128 & RA_OR_ZERO & B {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffffc;
+	*[ram]:4 ea = vmx_stvewx(VD128, raw_ea);
+}
+
+:stvx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x1c & VD128 & RA_OR_ZERO & B {
+	local ea:$(REGISTER_SIZE) = (RA_OR_ZERO + B) & 0xfffffffffffffff0;
+	*[ram]:16 ea = VD128;
+}
+
+:lvxl128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x2c & VD128 & RA_OR_ZERO & B {
+	local ea:$(REGISTER_SIZE) = (RA_OR_ZERO + B) & 0xfffffffffffffff0;
+	VD128 = *[ram]:16 ea;
+}
+
+:stvxl128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x3c & VD128 & RA_OR_ZERO & B {
+	local ea:$(REGISTER_SIZE) = (RA_OR_ZERO + B) & 0xfffffffffffffff0;
+	*[ram]:16 ea = VD128;
+}
+
+:lvlx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x40 & VD128 & RA_OR_ZERO & B {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	VD128 = vmx_lvlx(*[ram]:16 ea, raw_ea);
+}
+
+:lvrx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x44 & VD128 & RA_OR_ZERO & B {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	VD128 = vmx_lvrx(*[ram]:16 ea, raw_ea);
+}
+
+:stvlx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x50 & VD128 & RA_OR_ZERO & B {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	*[ram]:16 ea = vmx_stvlx(*[ram]:16 ea, VD128, raw_ea);
+}
+
+:stvrx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x54 & VD128 & RA_OR_ZERO & B {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	*[ram]:16 ea = vmx_stvrx(*[ram]:16 ea, VD128, raw_ea);
+}
+
+:lvlxl128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x60 & VD128 & RA_OR_ZERO & B {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	VD128 = vmx_lvlx(*[ram]:16 ea, raw_ea);
+}
+
+:lvrxl128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x64 & VD128 & RA_OR_ZERO & B {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	VD128 = vmx_lvrx(*[ram]:16 ea, raw_ea);
+}
+
+:stvlxl128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x70 & VD128 & RA_OR_ZERO & B {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	*[ram]:16 ea = vmx_stvlx(*[ram]:16 ea, VD128, raw_ea);
+}
+
+:stvrxl128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x74 & VD128 & RA_OR_ZERO & B {
+	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	*[ram]:16 ea = vmx_stvrx(*[ram]:16 ea, VD128, raw_ea);
+}
+
+# OP=4 VX128_5
+:vsldoi128 VD128,VA128,VB128,VX128_5_SH is OP=4 & VX128_XO4=1 & VD128 & VA128 & VB128 & VX128_5_SH {
+	VD128 = vmx_vsldoi(VA128, VB128, VX128_5_SH:1);
+}
+
+# OP=5 VX128_2
+:vperm128 VD128,VA128,VB128,VC128 is OP=5 & VX128_XO4=0 & VX128_2_XO9=0 & VD128 & VA128 & VB128 & VC128 {
+	VD128 = vmx_vperm(VA128, VB128, VC128);
+}
+
+# OP=5 VX128 FP Arithmetic & Dot Products (XO4=1)
+:vaddfp128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=0 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vaddfp(VA128, VB128);
+}
+
+:vsubfp128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=1 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vsubfp(VA128, VB128);
+}
+
+:vmulfp128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=2 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vmulfp(VA128, VB128);
+}
+
+:vmaddfp128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=3 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vmaddfp(VA128, VB128, VD128);
+}
+
+:vmaddcfp128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=4 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vmaddcfp(VA128, VB128, VD128);
+}
+
+:vnmsubfp128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=5 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vnmsubfp(VA128, VB128, VD128);
+}
+
+:vmsum3fp128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=6 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vmsum3fp(VA128, VB128);
+}
+
+:vmsum4fp128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=7 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vmsum4fp(VA128, VB128);
+}
+
+# OP=5 VX128 Bitwise, Select, Octet Shift (XO4=1, real bitwise semantics where exact)
+:vand128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=8 & VD128 & VA128 & VB128 {
+	VD128 = VA128 & VB128;
+}
+
+:vandc128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=9 & VD128 & VA128 & VB128 {
+	VD128 = VA128 & ~VB128;
+}
+
+:vnor128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=10 & VD128 & VA128 & VB128 {
+	VD128 = ~(VA128 | VB128);
+}
+
+:vor128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=11 & VD128 & VA128 & VB128 {
+	VD128 = VA128 | VB128;
+}
+
+:vxor128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=12 & VD128 & VA128 & VB128 {
+	VD128 = VA128 ^ VB128;
+}
+
+:vsel128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=13 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vsel(VA128, VB128, VD128);
+}
+
+:vslo128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=14 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vslo(VA128, VB128);
+}
+
+:vsro128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=15 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vsro(VA128, VB128);
+}
+
+# OP=5 VX128 Pack (XO4=0, XO6_9=8..15)
+:vpkshss128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=8 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vpkshss(VA128, VB128);
+}
+
+:vpkshus128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=9 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vpkshus(VA128, VB128);
+}
+
+:vpkswss128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=10 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vpkswss(VA128, VB128);
+}
+
+:vpkswus128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=11 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vpkswus(VA128, VB128);
+}
+
+:vpkuhum128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=12 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vpkuhum(VA128, VB128);
+}
+
+:vpkuhus128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=13 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vpkuhus(VA128, VB128);
+}
+
+:vpkuwum128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=14 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vpkuwum(VA128, VB128);
+}
+
+:vpkuwus128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=15 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vpkuwus(VA128, VB128);
+}
+
+# OP=6 VX128_R Compares (Rc=0 and Rc=1 -> cr6)
+:vcmpeqfp128 VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_R_RC=0 & VX128_R_XO7_9=0 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vcmpeqfp(VA128, VB128);
+}
+:vcmpeqfp128. VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_R_RC=1 & VX128_R_XO7_9=0 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vcmpeqfp(VA128, VB128);
+	cr6 = vmx_vcmp_cr6(VD128);
+}
+
+:vcmpgefp128 VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_R_RC=0 & VX128_R_XO7_9=1 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vcmpgefp(VA128, VB128);
+}
+:vcmpgefp128. VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_R_RC=1 & VX128_R_XO7_9=1 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vcmpgefp(VA128, VB128);
+	cr6 = vmx_vcmp_cr6(VD128);
+}
+
+:vcmpgtfp128 VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_R_RC=0 & VX128_R_XO7_9=2 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vcmpgtfp(VA128, VB128);
+}
+:vcmpgtfp128. VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_R_RC=1 & VX128_R_XO7_9=2 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vcmpgtfp(VA128, VB128);
+	cr6 = vmx_vcmp_cr6(VD128);
+}
+
+:vcmpbfp128 VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_R_RC=0 & VX128_R_XO7_9=3 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vcmpbfp(VA128, VB128);
+}
+:vcmpbfp128. VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_R_RC=1 & VX128_R_XO7_9=3 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vcmpbfp(VA128, VB128);
+	cr6 = vmx_vcmp_cr6(VD128);
+}
+
+:vcmpequw128 VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_R_RC=0 & VX128_R_XO7_9=4 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vcmpequw(VA128, VB128);
+}
+:vcmpequw128. VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_R_RC=1 & VX128_R_XO7_9=4 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vcmpequw(VA128, VB128);
+	cr6 = vmx_vcmp_cr6(VD128);
+}
+
+# OP=6 VX128 Shifts, Min/Max, Merge, Unpack
+:vrlw128 VD128,VA128,VB128 is OP=6 & VX128_XO4=1 & VX128_XO6_9=1 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vrlw(VA128, VB128);
+}
+
+:vslw128 VD128,VA128,VB128 is OP=6 & VX128_XO4=1 & VX128_XO6_9=3 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vslw(VA128, VB128);
+}
+
+:vsraw128 VD128,VA128,VB128 is OP=6 & VX128_XO4=1 & VX128_XO6_9=5 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vsraw(VA128, VB128);
+}
+
+:vsrw128 VD128,VA128,VB128 is OP=6 & VX128_XO4=1 & VX128_XO6_9=7 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vsrw(VA128, VB128);
+}
+
+:vmaxfp128 VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_XO6_9=10 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vmaxfp(VA128, VB128);
+}
+
+:vminfp128 VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_XO6_9=11 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vminfp(VA128, VB128);
+}
+
+:vmrghw128 VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_XO6_9=12 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vmrghw(VA128, VB128);
+}
+
+:vmrglw128 VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_XO6_9=13 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vmrglw(VA128, VB128);
+}
+
+:vupkhsb128 VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_XO6_9=14 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vupkhsb(VA128, VB128);
+}
+
+:vupklsb128 VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_XO6_9=15 & VD128 & VA128 & VB128 {
+	VD128 = vmx_vupklsb(VA128, VB128);
+}
+
+# OP=6 VX128_P Swizzle
+:vpermwi128 VD128,VB128,VX128_P_PERMH,VX128_P_PERML is OP=6 & VX128_P_XO4_5=1 & VX128_P_XO9_10=1 & VD128 & VB128 & VX128_P_PERMH & VX128_P_PERML {
+	local perm:1 = (VX128_P_PERMH << 5) | VX128_P_PERML;
+	VD128 = vmx_vpermwi(VB128, perm);
+}
+
+# OP=6 VX128_4 D3D Pack & Rotate-Insert (vrlimi128 MUST read VD128 as live-in!)
+:vpkd3d128 VD128,VB128,VX128_4_IMM,VX128_4_Z is OP=6 & VX128_4_XO4_5=1 & VX128_4_XO8_10=6 & VD128 & VB128 & VX128_4_IMM & VX128_4_Z {
+	VD128 = vmx_vpkd3d(VB128, VX128_4_IMM:1, VX128_4_Z:1);
+}
+
+:vrlimi128 VD128,VB128,VX128_4_IMM,VX128_4_Z is OP=6 & VX128_4_XO4_5=1 & VX128_4_XO8_10=7 & VD128 & VB128 & VX128_4_IMM & VX128_4_Z {
+	VD128 = vmx_vrlimi(VD128, VB128, VX128_4_IMM:1, VX128_4_Z:1);
+}
+
+# OP=6 VX128_3 Unary, Convert, Round, Splat, D3D Unpack
+:vcfpsxws128 VD128,VB128,VX128_3_UIMM is OP=6 & VX128_3_XO=0x23 & VD128 & VB128 & VX128_3_UIMM {
+	VD128 = vmx_vcfpsxws(VB128, VX128_3_UIMM:1);
+}
+
+:vcfpuxws128 VD128,VB128,VX128_3_UIMM is OP=6 & VX128_3_XO=0x27 & VD128 & VB128 & VX128_3_UIMM {
+	VD128 = vmx_vcfpuxws(VB128, VX128_3_UIMM:1);
+}
+
+:vcsxwfp128 VD128,VB128,VX128_3_UIMM is OP=6 & VX128_3_XO=0x2b & VD128 & VB128 & VX128_3_UIMM {
+	VD128 = vmx_vcsxwfp(VB128, VX128_3_UIMM:1);
+}
+
+:vcuxwfp128 VD128,VB128,VX128_3_UIMM is OP=6 & VX128_3_XO=0x2f & VD128 & VB128 & VX128_3_UIMM {
+	VD128 = vmx_vcuxwfp(VB128, VX128_3_UIMM:1);
+}
+
+:vrfim128 VD128,VB128 is OP=6 & VX128_3_XO=0x33 & VD128 & VB128 {
+	VD128 = vmx_vrfim(VB128);
+}
+
+:vrfin128 VD128,VB128 is OP=6 & VX128_3_XO=0x37 & VD128 & VB128 {
+	VD128 = vmx_vrfin(VB128);
+}
+
+:vrfip128 VD128,VB128 is OP=6 & VX128_3_XO=0x3b & VD128 & VB128 {
+	VD128 = vmx_vrfip(VB128);
+}
+
+:vrfiz128 VD128,VB128 is OP=6 & VX128_3_XO=0x3f & VD128 & VB128 {
+	VD128 = vmx_vrfiz(VB128);
+}
+
+:vrefp128 VD128,VB128 is OP=6 & VX128_3_XO=0x63 & VD128 & VB128 {
+	VD128 = vmx_vrefp(VB128);
+}
+
+:vrsqrtefp128 VD128,VB128 is OP=6 & VX128_3_XO=0x67 & VD128 & VB128 {
+	VD128 = vmx_vrsqrtefp(VB128);
+}
+
+:vexptefp128 VD128,VB128 is OP=6 & VX128_3_XO=0x6b & VD128 & VB128 {
+	VD128 = vmx_vexptefp(VB128);
+}
+
+:vlogefp128 VD128,VB128 is OP=6 & VX128_3_XO=0x6f & VD128 & VB128 {
+	VD128 = vmx_vlogefp(VB128);
+}
+
+:vspltw128 VD128,VB128,VX128_3_UIMM is OP=6 & VX128_3_XO=0x73 & VD128 & VB128 & VX128_3_UIMM {
+	VD128 = vmx_vspltw(VB128, VX128_3_UIMM:1);
+}
+
+:vspltisw128 VD128,VX128_3_SIMM is OP=6 & VX128_3_XO=0x77 & VD128 & VX128_3_SIMM {
+	local val:4 = sext(VX128_3_SIMM:1);
+	VD128 = vmx_vspltisw(val);
+}
+
+:vupkd3d128 VD128,VB128,VX128_3_UIMM is OP=6 & VX128_3_XO=0x7f & VD128 & VB128 & VX128_3_UIMM {
+	VD128 = vmx_vupkd3d(VB128, VX128_3_UIMM:1);
+}

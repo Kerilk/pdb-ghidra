@@ -13,6 +13,8 @@ Two-stage Microsoft PDB -> Ghidra pipeline built on [`ruby-pdb`](https://github.
      - `SourceFileManager` import for C13 source file checksums and address-to-line entries (Ghidra 11.2+ / 12.x).
 3. **Headless Wrapper (`scripts/build_ghidra_project.sh`)**:
    - Runs `pdb-export-ghidra` and Ghidra `analyzeHeadless` in one command.
+4. **Xbox 360 Xenon / VMX128 Processor Module (`ghidra-xenon/`)**:
+   - Adds the `PowerPC:BE:64:Xenon-32addr` language and Xbox 360 `.cspec` (`v2`–`v13` vector ABI, `r1+0x54` stack save area, non-volatile `v14`–`v127`) with full VMX128 disassembly & p-code lifting (`lvx128`/`stvx128`/`vpermwi128`/`vrlimi128`/`vmsum3fp128`/`dcbz128`, etc.).
 
 ## Requirements
 
@@ -24,16 +26,22 @@ Two-stage Microsoft PDB -> Ghidra pipeline built on [`ruby-pdb`](https://github.
 
 ## Usage
 
+### 0. (Optional, Xbox 360) Build & Install `GhidraXenon`
+```bash
+scripts/build_xenon_extension.sh --zip ./GhidraXenon.zip
+```
+This compiles `ppc_64_xenon_be.sla` against your installed Ghidra `PowerPC` `.sinc` files, installs `GhidraXenon` into `$GHIDRA_HOME/Ghidra/Extensions/GhidraXenon`, and writes an installable `GhidraXenon.zip` (for Ghidra GUI: `File -> Install Extensions...`).
+
 ### 1. Export PDB IR
 ```bash
 exporter/bin/pdb-export-ghidra path/to/game.pdb -o game.pdb-ir.json
 ```
 
 ### 2. Import in Ghidra GUI
-- Add `ghidra/` to Script Manager's script directories (`Script Directories`), open your loaded program, run `ImportPdbIr.java`, and select `game.pdb-ir.json` (pass `--group-by-file` / `--no-group-by-file` when invoking headlessly to override auto folder grouping).
+- Add `ghidra/` to Script Manager's script directories (`Script Directories`), open your loaded program (optionally run `SwitchToXenon.java` first for Xbox 360), run `ImportPdbIr.java`, and select `game.pdb-ir.json` (pass `--group-by-file` / `--no-group-by-file` when invoking headlessly to override auto folder grouping).
 
 ### 3. Build a Ghidra project headlessly
 ```bash
-scripts/build_ghidra_project.sh path/to/default.xex path/to/game.pdb ./projects my_proj
+scripts/build_ghidra_project.sh path/to/default.xex path/to/game.pdb ./projects my_proj --xenon
 ```
-Optional flags: `--analyze`, `--no-lines`, `--no-flatten`, `--group-by-file`, `--no-group-by-file`, `--ir-out PATH`.
+Optional flags: `--xenon`, `--analyze`, `--no-lines`, `--no-flatten`, `--group-by-file`, `--no-group-by-file`, `--ir-out PATH`.

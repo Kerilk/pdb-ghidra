@@ -1,0 +1,11 @@
+# SLA specification file for Xbox 360 Xenon PowerPC 64-bit big endian w/VMX128 and 32-bit addressing
+
+@define ENDIAN "big"
+
+@define REGISTER_SIZE "8"
+@define BIT_64 "64"
+@define EATRUNC "ea:4"
+
+@include "ppc_common.sinc"
+@include "altivec_xenon.sinc"
+@include "vmx128.sinc"
