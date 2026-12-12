@@ -1,2 +1,39 @@
 # pdb-ghidra
-Add pdb comprehensive pdb support to Ghidra
+
+Two-stage Microsoft PDB -> Ghidra pipeline built on [`ruby-pdb`](https://github.com/Kerilk/ruby-pdb), bypassing Ghidra's C header parser limitations (`CParser`, C++ nested types/templates, anonymous structs/unions, explicit offsets, big-endian bitfields, and VC8 split-`LF_FIELDLIST` seam corruption).
+
+## Architecture
+
+1. **Ruby IR Exporter (`exporter/`)**:
+   - Uses `ruby-pdb` (`~> 0.1`) to repair split-`LF_FIELDLIST` corruption, deduplicate/resolve forward references to canonical TPI records, preserve exact offsets/bitfields/base classes/vftable slots/varargs, split C++ namespaces cleanly outside `<...>` templates, extract type source/header locations (`IPI` `LF_UDT_MOD_SRC_LINE`/`LF_UDT_SRC_LINE` on modern PDBs, or heuristic C13 method attribution on older PDBs), extract function signatures + parameter names/registers + typed globals + publics, and normalize C13 source/line mappings into a versioned JSON IR (`schema_version: 1`).
+2. **Ghidra Java Importer (`ghidra/`)**:
+   - Modular `GhidraScript` (`ImportPdbIr.java` + `pdbir/*.java`) using Ghidra's bundled Gson:
+     - Two-pass `DataTypeManager` import with packing disabled (`setPackingEnabled(false)`), empty-base-optimization awareness, deterministic `_anon_*` types (hybrid flattening of anonymous structs inside structs, explicit named types inside unions), big-endian/little-endian bitfields (`insertBitFieldAt`), synthesized `*__vftable` structs, and optional header/source folder grouping (`/PDB/<file.ext>/<namespace>/...`, enabled by default for modern IPI PDBs and opt-in for older PDBs).
+     - `SymbolTable` / `FunctionManager` import with `GhidraClass` hierarchy, `__thiscall` + varargs calling convention mapping, typed parameters, typed globals, and fallback public labels.
+     - `SourceFileManager` import for C13 source file checksums and address-to-line entries (Ghidra 11.2+ / 12.x).
+3. **Headless Wrapper (`scripts/build_ghidra_project.sh`)**:
+   - Runs `pdb-export-ghidra` and Ghidra `analyzeHeadless` in one command.
+
+## Requirements
+
+- Ruby `>= 3.1` with `ruby-pdb` (`~> 0.1`):
+  ```bash
+  gem install ruby-pdb -v '~> 0.1'
+  ```
+- Ghidra `12.x` (tested against Ghidra `12.2` + JDK `25`) and any required binary loader extension (e.g. `XEXLoaderWV` for Xbox 360 `.xex`).
+
+## Usage
+
+### 1. Export PDB IR
+```bash
+exporter/bin/pdb-export-ghidra path/to/game.pdb -o game.pdb-ir.json
+```
+
+### 2. Import in Ghidra GUI
+- Add `ghidra/` to Script Manager's script directories (`Script Directories`), open your loaded program, run `ImportPdbIr.java`, and select `game.pdb-ir.json` (pass `--group-by-file` / `--no-group-by-file` when invoking headlessly to override auto folder grouping).
+
+### 3. Build a Ghidra project headlessly
+```bash
+scripts/build_ghidra_project.sh path/to/default.xex path/to/game.pdb ./projects my_proj
+```
+Optional flags: `--analyze`, `--no-lines`, `--no-flatten`, `--group-by-file`, `--no-group-by-file`, `--ir-out PATH`.
