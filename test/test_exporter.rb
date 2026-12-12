@@ -519,4 +519,78 @@ class TestExporter < Minitest::Test
     derived = ir[:types].find { |t| t[:id] == derived_ti }
     assert_equal [{ type_id: base_ti, vbptr_offset: 8, vbtable_index: 2, virtual: true }], derived[:bases]
   end
+
+  def test_polymorphic_base_selection_under_empty_base_optimization
+    empty_ti = 0x1060
+    poly_base_ti = 0x1061
+    derived_ti = 0x1062
+    fl_empty = 0x1063
+    fl_poly = 0x1064
+    fl_derived = 0x1065
+    vts_ti = 0x1066
+    fn_ti = 0x1067
+    args_ti = 0x1068
+
+    base_empty = PDB::CodeView::FieldList::BaseClass.new
+    base_empty.base_type = empty_ti
+    base_empty.offset = FakeNumeric.new(0)
+
+    base_poly = PDB::CodeView::FieldList::BaseClass.new
+    base_poly.base_type = poly_base_ti
+    base_poly.offset = FakeNumeric.new(0)
+
+    vft_tab = PDB::CodeView::FieldList::VFuncTab.new
+    m_base = PDB::CodeView::FieldList::OneMethod.new
+    attr_base = PDB::CodeView::FieldAttributes.new
+    attr_base.method_kind = :intro_virt
+    m_base.attributes = attr_base
+    m_base.method_type = fn_ti
+    m_base.vtable_offset = 0
+    m_base.name = "Tick"
+
+    m_derived = PDB::CodeView::FieldList::OneMethod.new
+    attr_derived = PDB::CodeView::FieldAttributes.new
+    attr_derived.method_kind = :intro_virt
+    m_derived.attributes = attr_derived
+    m_derived.method_type = fn_ti
+    m_derived.vtable_offset = 4
+    m_derived.name = "Draw"
+
+    tpi_map = {
+      empty_ti     => FakeTypeRec.new(empty_ti, :class, FakeClassPayload.new(0, FakeTypeProps.new(false, false), fl_empty, 0, FakeNumeric.new(1), "NonCopyable", nil)),
+      poly_base_ti => FakeTypeRec.new(poly_base_ti, :class, FakeClassPayload.new(2, FakeTypeProps.new(false, false), fl_poly, vts_ti, FakeNumeric.new(4), "PolyBase", nil)),
+      derived_ti   => FakeTypeRec.new(derived_ti, :class, FakeClassPayload.new(3, FakeTypeProps.new(false, false), fl_derived, vts_ti, FakeNumeric.new(8), "DerivedObj", nil)),
+      fn_ti        => FakeTypeRec.new(fn_ti, :procedure, FakeProcPayload.new(0x03, :near_c, args_ti)),
+      args_ti      => FakeTypeRec.new(args_ti, :arglist, FakeArgList.new([]))
+    }
+    field_lists = {
+      fl_empty   => [],
+      fl_poly    => [vft_tab, m_base],
+      fl_derived => [base_empty, base_poly, m_derived]
+    }
+    tpi = Object.new
+    tpi.define_singleton_method(:records) { tpi_map.values }
+    tpi.define_singleton_method(:[]) { |id| tpi_map[id] }
+
+    vft_pub = PDB::CodeView::SymbolPayloads::Public32.new
+    vft_pub.name = "??_7DerivedObj@@6B@"
+    vft_pub.segment = 1
+    vft_pub.offset = 0x500
+    vft_pub.flags = PDB::CodeView::SymbolPayloads::Public32::Flags.new
+
+    fake_pdb = Object.new
+    fake_pdb.define_singleton_method(:resolver) { FakeResolver.new(tpi_map, field_lists) }
+    fake_pdb.define_singleton_method(:tpi_stream) { tpi }
+    fake_pdb.define_singleton_method(:dbi_stream) { FakeDbiStream.new(FakeDbiHeader.new(:powerpc_x360)) }
+    fake_pdb.define_singleton_method(:info_stream) { FakeInfoStream.new(FakeInfoHeader.new(FakeGuid.new("0000"), 1)) }
+    fake_pdb.define_singleton_method(:symbol_records) { FakeSymStream.new([], [FakeSymRec.new(:s_pub32, vft_pub)]) }
+    fake_pdb.define_singleton_method(:load_all_modules!) { {} }
+    fake_pdb.define_singleton_method(:names) { nil }
+    fake_pdb.define_singleton_method(:omap_from_src) { nil }
+
+    ir, = PdbGhidra::Exporter.new(fake_pdb, include_lines: false).build_ir
+    derived = ir[:types].find { |t| t[:id] == derived_ti }
+    assert_equal poly_base_ti, derived[:vftable_parent_id]
+    assert_equal derived_ti, ir[:publics].first[:vftable_class_id]
+  end
 end

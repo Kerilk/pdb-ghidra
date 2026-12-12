@@ -283,13 +283,9 @@ public final class TypeImporter {
         structsCreated++;
 
         if (td.vftable_slots != null && !td.vftable_slots.isEmpty()) {
-            int maxEnd = 0;
-            for (IrModel.VftableSlot s : td.vftable_slots) {
-                if (s.offset + pointerSize > maxEnd) {
-                    maxEnd = s.offset + pointerSize;
-                }
-            }
-            StructureDataType vft = new StructureDataType(cat, name + "__vftable", Math.max(pointerSize, maxEnd), dtm);
+            NavigableMap<Integer, MergedVftableSlot> mergedSlots = computeMergedVftableSlots(td);
+            int maxEnd = mergedSlots.isEmpty() ? pointerSize : Math.max(pointerSize, mergedSlots.lastKey() + pointerSize);
+            StructureDataType vft = new StructureDataType(cat, name + "__vftable", maxEnd, dtm);
             vft.setPackingEnabled(false);
             Structure addedVft = (Structure) dtm.addDataType(vft, DataTypeConflictHandler.REPLACE_HANDLER);
             vftables.put(td.id, addedVft);
@@ -777,29 +773,100 @@ public final class TypeImporter {
         return true;
     }
 
+    private static final class MergedVftableSlot {
+        final IrModel.VftableSlot slot;
+        final int ownerId;
+        final String ownerName;
+
+        MergedVftableSlot(IrModel.VftableSlot slot, int ownerId, String ownerName) {
+            this.slot = slot;
+            this.ownerId = ownerId;
+            this.ownerName = ownerName;
+        }
+    }
+
+    private NavigableMap<Integer, MergedVftableSlot> computeMergedVftableSlots(IrModel.TypeDef td) {
+        List<IrModel.TypeDef> chain = new ArrayList<>();
+        Set<Integer> seen = new HashSet<>();
+        IrModel.TypeDef cur = td;
+        while (cur != null && seen.add(cur.id)) {
+            chain.add(cur);
+            cur = findPrimaryBaseDef(cur);
+        }
+
+        NavigableMap<Integer, MergedVftableSlot> merged = new TreeMap<>();
+        for (int i = chain.size() - 1; i >= 0; i--) {
+            IrModel.TypeDef anc = chain.get(i);
+            if (anc.vftable_slots == null) {
+                continue;
+            }
+            String ownerName = (anc.name != null && !anc.name.isEmpty()) ? anc.name : anc.short_name;
+            for (IrModel.VftableSlot slot : anc.vftable_slots) {
+                if (slot != null && slot.offset >= 0) {
+                    merged.put(slot.offset, new MergedVftableSlot(slot, anc.id, ownerName));
+                }
+            }
+        }
+        return merged;
+    }
+
+    private IrModel.TypeDef findPrimaryBaseDef(IrModel.TypeDef cur) {
+        if (cur.bases != null) {
+            if (cur.vftable_parent_id != null) {
+                for (IrModel.BaseEntry b : cur.bases) {
+                    if (!b.virtual && b.offset == 0 && b.type_id == cur.vftable_parent_id) {
+                        IrModel.TypeDef cand = defById.get(b.type_id);
+                        if (cand != null) {
+                            return cand;
+                        }
+                    }
+                }
+            }
+            for (IrModel.BaseEntry b : cur.bases) {
+                if (!b.virtual && b.offset == 0) {
+                    IrModel.TypeDef cand = defById.get(b.type_id);
+                    if (cand != null && ((cand.vftable_slots != null && !cand.vftable_slots.isEmpty())
+                            || cand.vftable_parent_id != null)) {
+                        return cand;
+                    }
+                }
+            }
+            for (IrModel.BaseEntry b : cur.bases) {
+                if (!b.virtual && b.offset == 0) {
+                    IrModel.TypeDef cand = defById.get(b.type_id);
+                    if (cand != null) {
+                        return cand;
+                    }
+                }
+            }
+        }
+        return cur.vftable_parent_id != null ? defById.get(cur.vftable_parent_id) : null;
+    }
+
     private void populateVftable(IrModel.TypeDef td) {
         Structure vft = vftables.get(td.id);
         if (vft == null) {
             return;
         }
-        if (td.vftable_parent_id != null) {
-            Structure parentVft = vftables.get(td.vftable_parent_id);
-            if (parentVft != null && parentVft.getLength() > 0 && parentVft.getLength() <= vft.getLength()) {
-                try {
-                    vft.replaceAtOffset(0, parentVft, parentVft.getLength(), "_base_vftable", null);
-                } catch (Exception ignored) {
-                }
-            }
-        }
-        for (IrModel.VftableSlot slot : td.vftable_slots) {
+        NavigableMap<Integer, MergedVftableSlot> mergedSlots = computeMergedVftableSlots(td);
+        Set<String> usedNames = new HashSet<>();
+        for (MergedVftableSlot ms : mergedSlots.values()) {
+            IrModel.VftableSlot slot = ms.slot;
             if (slot.offset < 0 || slot.offset + pointerSize > vft.getLength()) {
                 continue;
             }
             DataType fnType = resolve(slot.type_id);
             DataType slotPtr = new PointerDataType(fnType, pointerSize, dtm);
             String sname = sanitizeFieldName(slot.name, "slot_" + (slot.offset / pointerSize));
+            if (!usedNames.add(sname)) {
+                sname = sname + "_0x" + Integer.toHexString(slot.offset);
+                usedNames.add(sname);
+            }
+            String comment = (ms.ownerId != td.id && ms.ownerName != null && !ms.ownerName.isEmpty())
+                    ? "inherited from " + ms.ownerName
+                    : null;
             try {
-                vft.replaceAtOffset(slot.offset, slotPtr, pointerSize, sname, null);
+                vft.replaceAtOffset(slot.offset, slotPtr, pointerSize, sname, comment);
             } catch (Exception ignored) {
             }
         }

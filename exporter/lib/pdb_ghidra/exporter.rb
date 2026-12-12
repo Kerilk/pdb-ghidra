@@ -531,12 +531,14 @@ module PdbGhidra
 
         if p.respond_to?(:vtable_shape) && !p.vtable_shape.zero? && !vt_entries.empty?
           vftable_offset ||= 0
-          first_direct_base = bases.find { |b| !b[:virtual] }
-          if first_direct_base
-            base_def = @resolver.resolve_full_definition(first_direct_base[:type_id])
+          zero_direct_bases = bases.select { |b| !b[:virtual] && b[:offset].zero? }
+          candidate_bases = zero_direct_bases.empty? ? bases.reject { |b| b[:virtual] } : zero_direct_bases
+          candidate_bases.each do |db|
+            base_def = @resolver.resolve_full_definition(db[:type_id])
             bp = base_def&.payload
             if bp && bp.respond_to?(:vtable_shape) && !bp.vtable_shape.zero?
               vftable_parent_id = canon.call(base_def.type_index)
+              break
             end
           end
           vftable_slots = vt_entries.keys.sort.map { |idx| vt_entries[idx] }
@@ -663,23 +665,10 @@ module PdbGhidra
         by_id[t[:id]] = t
       end
 
-      # Walk primary direct base chain when a derived class overrides virtuals without adding new slots.
+      # Walk primary direct offset-0 base chain when a derived class overrides virtuals without adding new slots.
       effective_vft = {}
       by_id.each_key do |tid|
-        cur_id = tid
-        visited = Set.new
-        while cur_id && !visited.include?(cur_id)
-          visited << cur_id
-          td = by_id[cur_id]
-          break unless td
-
-          if td[:vftable_slots] && !td[:vftable_slots].empty?
-            effective_vft[tid] = cur_id
-            break
-          end
-          primary_base = td[:bases]&.find { |b| !b[:virtual] }
-          cur_id = primary_base&.[](:type_id)
-        end
+        resolve_effective_vft(tid, by_id, effective_vft, Set.new)
       end
 
       map = {}
@@ -690,6 +679,35 @@ module PdbGhidra
         map[td[:name]] ||= vft_id
       end
       map
+    end
+
+    def resolve_effective_vft(tid, by_id, effective_vft, visiting)
+      return effective_vft[tid] if effective_vft.key?(tid)
+      return nil if tid.nil? || visiting.include?(tid)
+
+      td = by_id[tid]
+      return nil unless td
+
+      if td[:vftable_slots] && !td[:vftable_slots].empty?
+        effective_vft[tid] = tid
+        return tid
+      end
+
+      visiting.add(tid)
+      begin
+        if td[:vftable_parent_id]
+          res = resolve_effective_vft(td[:vftable_parent_id], by_id, effective_vft, visiting)
+          return effective_vft[tid] = res if res
+        end
+        zero_bases = (td[:bases] || []).select { |b| !b[:virtual] && b[:offset].zero? }
+        zero_bases.each do |b|
+          res = resolve_effective_vft(b[:type_id], by_id, effective_vft, visiting)
+          return effective_vft[tid] = res if res
+        end
+      ensure
+        visiting.delete(tid)
+      end
+      nil
     end
 
     def collect_publics(covered_rvas, vftable_class_map)
