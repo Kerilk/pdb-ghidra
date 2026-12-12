@@ -43,9 +43,9 @@ end
 elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
 
 puts format(
-  "Exported %s in %.2fs: %d types (%d vftables), %d typedefs, %d functions, %d globals, %d publics, %d source files, %d line entries",
+  "Exported %s in %.2fs: %d types (%d vftables), %d typedefs, %d functions, %d thunks, %d globals, %d publics, %d source files, %d line entries",
   options[:output], elapsed,
   stats[:types], stats[:vftables], stats[:typedefs],
-  stats[:functions], stats[:globals], stats[:publics],
+  stats[:functions], stats[:thunks], stats[:globals], stats[:publics],
   stats[:source_files], stats[:line_entries]
 )

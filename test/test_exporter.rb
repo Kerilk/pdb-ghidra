@@ -155,16 +155,32 @@ class TestExporter < Minitest::Test
     param_sym.type_index = 0x74
     param_sym.register = 4 # PPC r3
 
+    thunk = PDB::CodeView::SymbolPayloads::Thunk32.new
+    thunk.name = "Game::Entity::vcall_thunk"
+    thunk.segment = 1
+    thunk.offset = 0x180
+    thunk.length = 8
+    thunk.ordinal = :adjustor
+
     mod = Object.new
     mod.define_singleton_method(:symbols) do
       [
         FakeSymRec.new(:s_gproc32, gproc),
         FakeSymRec.new(:s_register, param_sym),
+        FakeSymRec.new(:s_end, nil),
+        FakeSymRec.new(:s_thunk32, thunk),
         FakeSymRec.new(:s_end, nil)
       ]
     end
     mod.define_singleton_method(:file_checksums) { nil }
     mod.define_singleton_method(:line_fragments) { [] }
+
+    vft_pub = PDB::CodeView::SymbolPayloads::Public32.new
+    vft_pub.name = "??_7Entity@Game@@6B@"
+    vft_pub.segment = 1
+    vft_pub.offset = 0x500
+    vft_flags = PDB::CodeView::SymbolPayloads::Public32::Flags.new
+    vft_pub.flags = vft_flags
 
     fake_resolver = FakeResolver.new(tpi_map, field_lists)
     fake_pdb = Object.new
@@ -172,7 +188,7 @@ class TestExporter < Minitest::Test
     fake_pdb.define_singleton_method(:tpi_stream) { tpi }
     fake_pdb.define_singleton_method(:dbi_stream) { FakeDbiStream.new(FakeDbiHeader.new(:powerpc_x360)) }
     fake_pdb.define_singleton_method(:info_stream) { FakeInfoStream.new(FakeInfoHeader.new(FakeGuid.new("0000"), 1)) }
-    fake_pdb.define_singleton_method(:symbol_records) { FakeSymStream.new([udt, FakeSymRec.new(:s_gdata32, gdata)], []) }
+    fake_pdb.define_singleton_method(:symbol_records) { FakeSymStream.new([udt, FakeSymRec.new(:s_gdata32, gdata)], [FakeSymRec.new(:s_pub32, vft_pub)]) }
     fake_pdb.define_singleton_method(:load_all_modules!) { { 0 => mod } }
     fake_pdb.define_singleton_method(:names) { nil }
     fake_pdb.define_singleton_method(:omap_from_src) { nil }
@@ -184,7 +200,13 @@ class TestExporter < Minitest::Test
     assert_equal 1, stats[:vftables]
     assert_equal 1, stats[:typedefs]
     assert_equal 1, stats[:functions]
+    assert_equal 1, stats[:thunks]
     assert_equal 1, stats[:globals]
+    assert_equal 1, stats[:publics]
+
+    assert_equal "adjustor", ir[:thunks].first[:ordinal]
+    assert_equal 0x10180, ir[:thunks].first[:rva]
+    assert_equal cls_ti, ir[:publics].first[:vftable_class_id]
 
     cls = ir[:types].find { |t| t[:id] == cls_ti }
     assert_equal "Entity", cls[:short_name]

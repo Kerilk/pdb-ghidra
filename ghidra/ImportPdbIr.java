@@ -70,16 +70,18 @@ public class ImportPdbIr extends GhidraScript {
         long tEnd = System.nanoTime();
 
         println(String.format(Locale.ROOT,
-                "ImportPdbIr finished in %.2fs (JSON %.2fs): enums=%d structs=%d unions=%d vftables=%d typedefs=%d | "
+                "ImportPdbIr finished in %.2fs (JSON %.2fs): enums=%d structs=%d unions=%d (anonSynth=%d padded=%d) vftables=%d typedefs=%d | "
                         + "fields(placed=%d flattened=%d skipped=%d) bitfields(placed=%d failed=%d) | "
-                        + "funcs(created=%d updated=%d typed=%d skipped=%d) | "
-                        + "globals(labeled=%d typed=%d skipped=%d) publics=%d | "
+                        + "funcs(created=%d updated=%d typed=%d skipped=%d) thunks=%d | "
+                        + "globals(labeled=%d typed=%d skipped=%d) publics=%d vftablesTyped=%d | "
                         + "files=%d lines(added=%d skipped=%d)",
                 (tEnd - t0) / 1e9,
                 (tParse - t0) / 1e9,
                 typeImporter.enumsCreated,
                 typeImporter.structsCreated,
                 typeImporter.unionsCreated,
+                typeImporter.anonUnionsSynthesized,
+                typeImporter.unionsPadded,
                 typeImporter.vftablesCreated,
                 typeImporter.typedefsCreated,
                 typeImporter.fieldsPlaced,
@@ -91,10 +93,12 @@ public class ImportPdbIr extends GhidraScript {
                 symbolImporter.functionsUpdated,
                 symbolImporter.functionsTyped,
                 symbolImporter.functionsSkipped,
+                symbolImporter.thunksImported,
                 symbolImporter.globalsLabeled,
                 symbolImporter.globalsTyped,
                 symbolImporter.globalsSkipped,
                 symbolImporter.publicsLabeled,
+                symbolImporter.vftablesTyped,
                 lineImporter.filesRegistered,
                 lineImporter.linesAdded,
                 lineImporter.linesSkipped

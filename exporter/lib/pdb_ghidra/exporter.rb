@@ -92,13 +92,16 @@ module PdbGhidra
       end
 
       typedefs = collect_typedefs(canon, seen_type_ids)
-      functions, mod_globals = collect_modules(machine, canon)
+      functions, thunks, mod_globals = collect_modules(machine, canon)
       globals = collect_globals(mod_globals, canon)
 
       covered_rvas = Set.new
       functions.each { |f| covered_rvas << f[:rva] }
+      thunks.each { |t| covered_rvas << t[:rva] }
       globals.each { |g| covered_rvas << g[:rva] }
-      publics = collect_publics(covered_rvas)
+
+      vftable_class_map = build_vftable_class_map(exported_types)
+      publics = collect_publics(covered_rvas, vftable_class_map)
 
       source_files, line_entries = if @include_lines
                                      collect_lines
@@ -119,6 +122,7 @@ module PdbGhidra
         types:          exported_types,
         typedefs:       typedefs,
         functions:      functions,
+        thunks:         thunks,
         globals:        globals,
         publics:        publics,
         source_files:   source_files,
@@ -130,6 +134,7 @@ module PdbGhidra
         vftables:     vftable_count,
         typedefs:     typedefs.size,
         functions:    functions.size,
+        thunks:       thunks.size,
         globals:      globals.size,
         publics:      publics.size,
         source_files: source_files.size,
@@ -630,7 +635,44 @@ module PdbGhidra
       by_key.values.sort_by { |g| g[:rva] }
     end
 
-    def collect_publics(covered_rvas)
+    def build_vftable_class_map(exported_types)
+      by_id = {}
+      exported_types.each do |t|
+        next unless %w[struct class interface].include?(t[:kind])
+
+        by_id[t[:id]] = t
+      end
+
+      # Walk primary direct base chain when a derived class overrides virtuals without adding new slots.
+      effective_vft = {}
+      by_id.each_key do |tid|
+        cur_id = tid
+        visited = Set.new
+        while cur_id && !visited.include?(cur_id)
+          visited << cur_id
+          td = by_id[cur_id]
+          break unless td
+
+          if td[:vftable_slots] && !td[:vftable_slots].empty?
+            effective_vft[tid] = cur_id
+            break
+          end
+          primary_base = td[:bases]&.find { |b| !b[:virtual] }
+          cur_id = primary_base&.[](:type_id)
+        end
+      end
+
+      map = {}
+      by_id.each do |tid, td|
+        vft_id = effective_vft[tid]
+        next unless vft_id && td[:name] && !td[:name].empty?
+
+        map[td[:name]] ||= vft_id
+      end
+      map
+    end
+
+    def collect_publics(covered_rvas, vftable_class_map)
       sym_stream = @pdb.symbol_records
       return [] unless sym_stream
 
@@ -649,7 +691,7 @@ module PdbGhidra
 
         seen_rvas << rva
         ns, short = self.class.split_cpp_name(name)
-        result << {
+        entry = {
           rva:         rva,
           name:        name,
           short_name:  short,
@@ -657,12 +699,19 @@ module PdbGhidra
           is_code:     p.code?,
           is_function: p.function?
         }
+        if name =~ /\A\?\?_7([^@]+(?:@[^@]+)*)@@6B@\z/
+          cls_name = Regexp.last_match(1).split("@").reverse.join("::")
+          vft_cid = vftable_class_map[cls_name]
+          entry[:vftable_class_id] = vft_cid if vft_cid
+        end
+        result << entry
       end
       result.sort_by { |pub| pub[:rva] }
     end
 
     def collect_modules(machine, canon)
       functions = {}
+      thunks = {}
       mod_globals = []
 
       @pdb.load_all_modules!.each_value do |mod|
@@ -682,9 +731,16 @@ module PdbGhidra
             else
               depth += 1
             end
-          when :s_block32, :s_with32, :s_thunk32, :s_inlinesite, :s_inlinesite2,
+          when :s_thunk32
+            if cur_proc
+              depth += 1
+            else
+              emit_thunk(sym, thunks)
+              depth = 1
+            end
+          when :s_block32, :s_with32, :s_inlinesite, :s_inlinesite2,
                :s_manslot, :s_sepcode
-            depth += 1 if cur_proc
+            depth += 1 if cur_proc || depth.positive?
           when :s_end, :s_inlinesite_end
             if cur_proc
               depth -= 1
@@ -694,6 +750,8 @@ module PdbGhidra
                 proc_vars = []
                 depth = 0
               end
+            elsif depth.positive?
+              depth -= 1
             end
           when :s_register
             if cur_proc && depth == 1
@@ -734,7 +792,27 @@ module PdbGhidra
         emit_proc(cur_proc, proc_vars, machine, canon, functions) if cur_proc
       end
 
-      [functions.values.sort_by { |f| f[:rva] }, mod_globals]
+      thunks.reject! { |rva, _| functions.key?(rva) }
+      [functions.values.sort_by { |f| f[:rva] }, thunks.values.sort_by { |t| t[:rva] }, mod_globals]
+    end
+
+    def emit_thunk(sym, thunks)
+      p = sym.payload
+      return unless p
+
+      rva = @resolver.segment_offset_to_rva(p.segment, p.offset)
+      return unless rva && rva.positive?
+
+      name = p.name.to_s
+      ns, short = self.class.split_cpp_name(name)
+      thunks[rva] ||= {
+        rva:        rva,
+        size:       p.length,
+        name:       name,
+        short_name: short,
+        namespace:  ns,
+        ordinal:    p.ordinal.to_s
+      }
     end
 
     def emit_proc(sym, vars, machine, canon, functions)

@@ -2,6 +2,7 @@ package pdbir;
 
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.data.Structure;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.DataUtilities;
 import ghidra.program.model.data.DataUtilities.ClearDataMode;
@@ -46,11 +47,14 @@ public final class SymbolImporter {
     public int functionsUpdated;
     public int functionsTyped;
     public int functionsSkipped;
+    public int thunksImported;
+    public int thunksSkipped;
     public int globalsLabeled;
     public int globalsTyped;
     public int globalsSkipped;
     public int publicsLabeled;
     public int publicsSkipped;
+    public int vftablesTyped;
 
     public SymbolImporter(Program program, IrModel.IrRoot ir, TypeImporter types) {
         this.program = program;
@@ -67,6 +71,9 @@ public final class SymbolImporter {
 
         monitor.setMessage("PDB IR: Importing functions...");
         importFunctions(monitor);
+
+        monitor.setMessage("PDB IR: Importing thunks...");
+        importThunks(monitor);
 
         monitor.setMessage("PDB IR: Importing global data symbols...");
         importGlobals(monitor);
@@ -265,6 +272,58 @@ public final class SymbolImporter {
         }
     }
 
+    private void importThunks(TaskMonitor monitor) throws Exception {
+        if (ir.thunks == null) {
+            return;
+        }
+        for (IrModel.ThunkEntry t : ir.thunks) {
+            monitor.checkCancelled();
+            if (t.rva <= 0 || occupiedFunctionStarts.contains(t.rva)) {
+                continue;
+            }
+            Address addr = imageBase.add(t.rva);
+            MemoryBlock blk = memory.getBlock(addr);
+            if (blk == null || !blk.isExecute()) {
+                thunksSkipped++;
+                continue;
+            }
+            Namespace ns = resolveNamespace(t.namespace);
+            String name = sanitizeSymbolName(t.short_name, "thunk_" + Long.toHexString(t.rva));
+            Function fn = funcMgr.getFunctionAt(addr);
+            if (fn == null) {
+                long span = Math.max(1L, t.size);
+                Address end = addr.add(span - 1);
+                if (end.compareTo(blk.getEnd()) > 0) {
+                    end = blk.getEnd();
+                }
+                try {
+                    funcMgr.createFunction(name, ns, addr, new AddressSet(addr, end), SourceType.IMPORTED);
+                    occupiedFunctionStarts.add(t.rva);
+                    thunksImported++;
+                } catch (Exception ex) {
+                    try {
+                        funcMgr.createFunction(name, ns, addr, new AddressSet(addr, addr), SourceType.IMPORTED);
+                        occupiedFunctionStarts.add(t.rva);
+                        thunksImported++;
+                    } catch (Exception ex2) {
+                        thunksSkipped++;
+                    }
+                }
+            } else {
+                try {
+                    if (!fn.isThunk()) {
+                        fn.setName(name, SourceType.IMPORTED);
+                        fn.setParentNamespace(ns);
+                    }
+                    occupiedFunctionStarts.add(t.rva);
+                    thunksImported++;
+                } catch (Exception ex) {
+                    thunksSkipped++;
+                }
+            }
+        }
+    }
+
     private void importPublics(TaskMonitor monitor) throws Exception {
         if (ir.publics == null) {
             return;
@@ -275,23 +334,37 @@ public final class SymbolImporter {
                 continue;
             }
             Address addr = imageBase.add(p.rva);
-            if (!memory.contains(addr)) {
+            MemoryBlock blk = memory.getBlock(addr);
+            if (blk == null) {
                 publicsSkipped++;
                 continue;
             }
             Symbol primary = symTab.getPrimarySymbol(addr);
-            if (primary != null && primary.getSource() != SourceType.DEFAULT) {
-                continue;
+            if (primary == null || primary.getSource() == SourceType.DEFAULT) {
+                Namespace ns = resolveNamespace(p.namespace);
+                String name = sanitizeSymbolName(p.short_name, "pub_" + Long.toHexString(p.rva));
+                try {
+                    Symbol s = symTab.createLabel(addr, name, ns, SourceType.IMPORTED);
+                    s.setPrimary();
+                    publicsLabeled++;
+                } catch (Exception ex) {
+                    publicsSkipped++;
+                }
             }
 
-            Namespace ns = resolveNamespace(p.namespace);
-            String name = sanitizeSymbolName(p.short_name, "pub_" + Long.toHexString(p.rva));
-            try {
-                Symbol s = symTab.createLabel(addr, name, ns, SourceType.IMPORTED);
-                s.setPrimary();
-                publicsLabeled++;
-            } catch (Exception ex) {
-                publicsSkipped++;
+            if (p.vftable_class_id != null && !blk.isExecute()) {
+                Structure vft = types.getVftable(p.vftable_class_id);
+                int vlen = vft != null ? vft.getLength() : 0;
+                if (vlen > 0) {
+                    Address end = addr.add(vlen - 1);
+                    if (end.compareTo(blk.getEnd()) <= 0 && DataUtilities.isUndefinedRange(program, addr, end)) {
+                        try {
+                            DataUtilities.createData(program, addr, vft, vlen, ClearDataMode.CLEAR_ALL_UNDEFINED_CONFLICT_DATA);
+                            vftablesTyped++;
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
             }
         }
     }

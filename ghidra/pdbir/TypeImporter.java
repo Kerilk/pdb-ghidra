@@ -26,11 +26,15 @@ public final class TypeImporter {
     private final Map<Integer, DataType> resolved = new HashMap<>();
     private final Map<Integer, Structure> vftables = new HashMap<>();
     private final Set<Integer> resolving = new HashSet<>();
+    private final Set<Integer> populatedComposites = new HashSet<>();
+    private final Set<Integer> populatingComposites = new HashSet<>();
     private final Set<String> usedAnonNames = new HashSet<>();
 
     public int enumsCreated;
     public int structsCreated;
     public int unionsCreated;
+    public int anonUnionsSynthesized;
+    public int unionsPadded;
     public int vftablesCreated;
     public int typedefsCreated;
     public int fieldsPlaced;
@@ -272,12 +276,18 @@ public final class TypeImporter {
         if (ir.types == null) {
             return;
         }
+        // Populate unions first (recursively via ensureCompositePopulated for nested union/array chains)
+        // so ArrayDataType counts always see final Union lengths.
         for (IrModel.TypeDef td : ir.types) {
             monitor.checkCancelled();
             if ("union".equals(td.kind)) {
-                populateUnion(td);
-            } else if (isStructKind(td.kind)) {
-                populateStruct(td);
+                ensureCompositePopulated(td.id);
+            }
+        }
+        for (IrModel.TypeDef td : ir.types) {
+            monitor.checkCancelled();
+            if (isStructKind(td.kind)) {
+                ensureCompositePopulated(td.id);
             }
         }
         for (IrModel.TypeDef td : ir.types) {
@@ -288,38 +298,110 @@ public final class TypeImporter {
         }
     }
 
+    private void ensureCompositePopulated(int id) {
+        if (populatedComposites.contains(id) || populatingComposites.contains(id)) {
+            return;
+        }
+        IrModel.TypeDef td = defById.get(id);
+        if (td == null) {
+            return;
+        }
+        populatingComposites.add(id);
+        try {
+            if ("union".equals(td.kind)) {
+                populateUnion(td);
+            } else if (isStructKind(td.kind)) {
+                populateStruct(td);
+            }
+            populatedComposites.add(id);
+        } finally {
+            populatingComposites.remove(id);
+        }
+    }
+
     private void populateUnion(IrModel.TypeDef td) {
         DataType raw = resolved.get(td.id);
         if (!(raw instanceof Union union)) {
             return;
         }
-        if (td.fields == null || td.fields.isEmpty()) {
-            return;
-        }
-        for (IrModel.FieldEntry f : td.fields) {
-            String fname = sanitizeFieldName(f.name, "field_0x" + Integer.toHexString(f.offset));
-            if (f.bitfield != null) {
-                DataType baseDt = sanitizeBitfieldBase(resolve(f.bitfield.base_type_id));
-                try {
-                    union.addBitField(baseDt, f.bitfield.bit_size, fname, null);
-                    bitfieldsPlaced++;
-                } catch (Exception ex) {
-                    bitfieldsFailed++;
+        if (td.fields != null && !td.fields.isEmpty()) {
+            for (IrModel.FieldEntry f : td.fields) {
+                String fname = sanitizeFieldName(f.name, "field_0x" + Integer.toHexString(f.offset));
+                if (f.bitfield != null) {
+                    DataType baseDt = sanitizeBitfieldBase(resolve(f.bitfield.base_type_id));
+                    int bw = baseDt.getLength();
+                    if (bw > 0 && f.bitfield.bit_offset == 0) {
+                        try {
+                            union.addBitField(baseDt, f.bitfield.bit_size, fname, null);
+                            bitfieldsPlaced++;
+                        } catch (Exception ex) {
+                            bitfieldsFailed++;
+                        }
+                    } else if (bw > 0 && f.bitfield.bit_offset > 0 && f.bitfield.bit_offset + f.bitfield.bit_size <= bw * 8) {
+                        try {
+                            StructureDataType bfWrap = new StructureDataType(
+                                    union.getCategoryPath(),
+                                    union.getName() + "__bf_" + fname,
+                                    bw, dtm);
+                            bfWrap.setPackingEnabled(false);
+                            bfWrap.insertBitFieldAt(0, bw, f.bitfield.bit_offset, baseDt, f.bitfield.bit_size, fname, null);
+                            DataType addedWrap = dtm.addDataType(bfWrap, DataTypeConflictHandler.REPLACE_HANDLER);
+                            union.add(addedWrap, bw, fname, null);
+                            bitfieldsPlaced++;
+                        } catch (Exception ex) {
+                            bitfieldsFailed++;
+                        }
+                    } else {
+                        bitfieldsFailed++;
+                    }
+                    continue;
                 }
-                continue;
+                if (isZeroSizedField(f.type_id)) {
+                    fieldsSkipped++;
+                    continue;
+                }
+                DataType fdt = sanitizeMemberDataType(resolve(f.type_id));
+                int len = fdt.getLength() > 0 ? fdt.getLength() : 1;
+                try {
+                    union.add(fdt, len, fname, null);
+                    fieldsPlaced++;
+                } catch (Exception ex) {
+                    fieldsSkipped++;
+                }
             }
-            if (isZeroSizedField(f.type_id)) {
-                fieldsSkipped++;
-                continue;
-            }
-            DataType fdt = sanitizeMemberDataType(resolve(f.type_id));
-            int len = fdt.getLength() > 0 ? fdt.getLength() : 1;
+        }
+        if (td.size > 0 && union.getLength() < td.size) {
             try {
-                union.add(fdt, len, fname, null);
-                fieldsPlaced++;
-            } catch (Exception ex) {
-                fieldsSkipped++;
+                DataType pad = new ArrayDataType(Undefined1DataType.dataType, td.size, 1, dtm);
+                union.add(pad, td.size, "_pad_" + td.size, "PDB union size padding");
+                unionsPadded++;
+            } catch (Exception ignored) {
             }
+        }
+    }
+
+    private static final class ResolvedMember {
+        final int offset;
+        final int endOffset;
+        final String name;
+        final String comment;
+        final DataType dataType;
+        final int byteWidth;
+        final boolean isBitfield;
+        final int bitOffset;
+        final int bitSize;
+
+        ResolvedMember(int offset, int byteWidth, String name, String comment,
+                DataType dataType, boolean isBitfield, int bitOffset, int bitSize) {
+            this.offset = offset;
+            this.endOffset = offset + byteWidth;
+            this.byteWidth = byteWidth;
+            this.name = name;
+            this.comment = comment;
+            this.dataType = dataType;
+            this.isBitfield = isBitfield;
+            this.bitOffset = bitOffset;
+            this.bitSize = bitSize;
         }
     }
 
@@ -332,20 +414,42 @@ public final class TypeImporter {
             return;
         }
 
-        // Collect all non-bitfield offsets first so EBO bases or vptr don't overwrite real members at offset 0.
-        Set<Integer> occupiedScalarOffsets = new HashSet<>();
         List<FlattenedMember> expandedFields = new ArrayList<>();
         if (td.fields != null) {
             expandFields(td.fields, 0, expandedFields, new HashSet<>(), new HashSet<>());
         }
+
+        int structLen = struct.getLength();
+        List<ResolvedMember> members = new ArrayList<>(expandedFields.size());
         for (FlattenedMember fm : expandedFields) {
-            if (fm.bitfield == null) {
-                occupiedScalarOffsets.add(fm.offset);
+            if (fm.bitfield != null) {
+                IrModel.BitfieldInfo bf = fm.bitfield;
+                DataType baseDt = sanitizeBitfieldBase(resolve(bf.base_type_id));
+                int bw = baseDt.getLength();
+                if (bw <= 0 || bf.bit_size <= 0 || bf.bit_offset < 0
+                        || fm.offset < 0 || fm.offset + bw > structLen
+                        || bf.bit_offset + bf.bit_size > bw * 8) {
+                    bitfieldsFailed++;
+                    continue;
+                }
+                members.add(new ResolvedMember(fm.offset, bw, fm.name, fm.comment, baseDt, true, bf.bit_offset, bf.bit_size));
+            } else {
+                if (isZeroSizedField(fm.type_id)) {
+                    fieldsSkipped++;
+                    continue;
+                }
+                DataType fdt = sanitizeMemberDataType(resolve(fm.type_id));
+                int len = fdt.getLength();
+                if (len <= 0 || fm.offset < 0 || fm.offset + len > structLen) {
+                    fieldsSkipped++;
+                    continue;
+                }
+                members.add(new ResolvedMember(fm.offset, len, fm.name, fm.comment, fdt, false, 0, 0));
             }
         }
 
-        // 1. Place base classes
-        Set<Integer> baseOffsets = new HashSet<>();
+        // 1. Place non-overlapping direct base classes
+        List<int[]> baseSpans = new ArrayList<>();
         if (td.bases != null) {
             int baseIdx = 0;
             for (IrModel.BaseEntry b : td.bases) {
@@ -354,98 +458,241 @@ public final class TypeImporter {
                     continue;
                 }
                 IrModel.TypeDef baseDef = defById.get(b.type_id);
-                boolean emptyEbo = baseDef != null
-                        && (baseDef.fields == null || baseDef.fields.isEmpty())
-                        && occupiedScalarOffsets.contains(b.offset);
-                if (emptyEbo) {
+                DataType baseDt = sanitizeMemberDataType(resolve(b.type_id));
+                int blen = baseDt.getLength();
+                int bStart = b.offset;
+                int bEnd = bStart + blen;
+                if (blen <= 0 || bStart < 0 || bEnd > structLen) {
                     fieldsSkipped++;
                     baseIdx++;
                     continue;
                 }
-                DataType baseDt = sanitizeMemberDataType(resolve(b.type_id));
-                int blen = baseDt.getLength();
-                if (blen > 0 && b.offset >= 0 && b.offset + blen <= struct.getLength()) {
-                    String bname = (baseDef != null && baseDef.short_name != null && !baseDef.short_name.isEmpty())
-                            ? "base_" + sanitizeFieldName(baseDef.short_name, "b" + baseIdx)
-                            : "base_" + baseIdx;
-                    try {
-                        struct.replaceAtOffset(b.offset, baseDt, blen, bname, "base class");
-                        baseOffsets.add(b.offset);
-                        fieldsPlaced++;
-                    } catch (Exception ex) {
-                        fieldsSkipped++;
+                boolean conflicts = false;
+                for (ResolvedMember m : members) {
+                    if (m.offset < bEnd && m.endOffset > bStart) {
+                        conflicts = true;
+                        break;
                     }
-                } else {
+                }
+                if (conflicts) {
+                    fieldsSkipped++;
+                    baseIdx++;
+                    continue;
+                }
+                String bname = (baseDef != null && baseDef.short_name != null && !baseDef.short_name.isEmpty())
+                        ? "base_" + sanitizeFieldName(baseDef.short_name, "b" + baseIdx)
+                        : "base_" + baseIdx;
+                try {
+                    struct.replaceAtOffset(bStart, baseDt, blen, bname, "base class");
+                    baseSpans.add(new int[]{bStart, bEnd});
+                    fieldsPlaced++;
+                } catch (Exception ex) {
                     fieldsSkipped++;
                 }
                 baseIdx++;
             }
         }
 
-        // 2. Place __vftable pointer if this class introduces a vptr not covered by a base or field at voff
+        // 2. Place __vftable pointer if this class introduces a vptr not covered by a base or member
         Structure vft = vftables.get(td.id);
         if (vft != null && td.vftable_offset != null) {
             int voff = td.vftable_offset;
-            if (voff >= 0 && voff + pointerSize <= struct.getLength()
-                    && !baseOffsets.contains(voff)
-                    && !occupiedScalarOffsets.contains(voff)) {
-                try {
-                    PointerDataType vptr = new PointerDataType(vft, pointerSize, dtm);
-                    struct.replaceAtOffset(voff, vptr, pointerSize, "__vftable", "virtual method table pointer");
-                    fieldsPlaced++;
-                } catch (Exception ignored) {
+            int vend = voff + pointerSize;
+            if (voff >= 0 && vend <= structLen && !overlapsSpans(voff, vend, baseSpans)) {
+                boolean hitsMember = false;
+                for (ResolvedMember m : members) {
+                    if (m.offset < vend && m.endOffset > voff) {
+                        hitsMember = true;
+                        break;
+                    }
+                }
+                if (!hitsMember) {
+                    try {
+                        PointerDataType vptr = new PointerDataType(vft, pointerSize, dtm);
+                        struct.replaceAtOffset(voff, vptr, pointerSize, "__vftable", "virtual method table pointer");
+                        fieldsPlaced++;
+                    } catch (Exception ignored) {
+                    }
                 }
             }
         }
 
-        // 3. Place regular fields (non-bitfields) and track offsets
-        for (FlattenedMember fm : expandedFields) {
-            if (fm.bitfield != null) {
-                continue;
+        if (members.isEmpty()) {
+            return;
+        }
+
+        // 3. Group resolved members into connected overlapping byte intervals
+        members.sort(Comparator.comparingInt((ResolvedMember m) -> m.offset)
+                .thenComparingInt(m -> -m.endOffset));
+
+        CategoryPath cat = struct.getCategoryPath();
+        int idx = 0;
+        while (idx < members.size()) {
+            int clusterStart = members.get(idx).offset;
+            int clusterEnd = members.get(idx).endOffset;
+            int endIdx = idx + 1;
+            while (endIdx < members.size() && members.get(endIdx).offset < clusterEnd) {
+                if (members.get(endIdx).endOffset > clusterEnd) {
+                    clusterEnd = members.get(endIdx).endOffset;
+                }
+                endIdx++;
             }
-            if (isZeroSizedField(fm.type_id)) {
-                fieldsSkipped++;
-                continue;
+
+            List<ResolvedMember> cluster = members.subList(idx, endIdx);
+            if (isConflictFreeCluster(cluster)) {
+                for (ResolvedMember m : cluster) {
+                    placeMemberDirectly(struct, m, 0);
+                }
+            } else {
+                placeOverlappingClusterAsUnion(struct, cat, clusterStart, clusterEnd, cluster);
             }
-            DataType fdt = sanitizeMemberDataType(resolve(fm.type_id));
-            int len = fdt.getLength();
-            if (len <= 0 || fm.offset < 0) {
-                fieldsSkipped++;
-                continue;
+            idx = endIdx;
+        }
+    }
+
+    private static boolean overlapsSpans(int start, int end, List<int[]> spans) {
+        for (int[] sp : spans) {
+            if (sp[0] < end && sp[1] > start) {
+                return true;
             }
-            if (fm.offset + len > struct.getLength()) {
-                fieldsSkipped++;
-                continue;
+        }
+        return false;
+    }
+
+    private static boolean isConflictFreeCluster(List<ResolvedMember> cluster) {
+        if (cluster.size() <= 1) {
+            return true;
+        }
+        for (ResolvedMember m : cluster) {
+            if (!m.isBitfield) {
+                return false;
             }
+        }
+        for (int i = 0; i < cluster.size(); i++) {
+            ResolvedMember a = cluster.get(i);
+            int aBitStart = a.offset * 8 + a.bitOffset;
+            int aBitEnd = aBitStart + a.bitSize;
+            for (int j = i + 1; j < cluster.size(); j++) {
+                ResolvedMember b = cluster.get(j);
+                int bBitStart = b.offset * 8 + b.bitOffset;
+                int bBitEnd = bBitStart + b.bitSize;
+                if (aBitStart < bBitEnd && bBitStart < aBitEnd) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private void placeMemberDirectly(Structure target, ResolvedMember m, int baseOffset) {
+        int relOffset = m.offset - baseOffset;
+        if (m.isBitfield) {
             try {
-                struct.replaceAtOffset(fm.offset, fdt, len, fm.name, fm.comment);
+                target.insertBitFieldAt(relOffset, m.byteWidth, m.bitOffset, m.dataType, m.bitSize, m.name, m.comment);
+                bitfieldsPlaced++;
+            } catch (Exception ex) {
+                bitfieldsFailed++;
+            }
+        } else {
+            try {
+                target.replaceAtOffset(relOffset, m.dataType, m.byteWidth, m.name, m.comment);
                 fieldsPlaced++;
             } catch (Exception ex) {
                 fieldsSkipped++;
             }
         }
+    }
 
-        // 4. Place bitfields using insertBitFieldAt (CodeView position is already LSB-relative, matching Ghidra BE/LE)
-        for (FlattenedMember fm : expandedFields) {
-            if (fm.bitfield == null) {
-                continue;
+    private void placeOverlappingClusterAsUnion(
+            Structure parent,
+            CategoryPath cat,
+            int clusterStart,
+            int clusterEnd,
+            List<ResolvedMember> cluster) {
+        int clusterSize = clusterEnd - clusterStart;
+        List<List<ResolvedMember>> branches = new ArrayList<>();
+        for (ResolvedMember m : cluster) {
+            boolean placed = false;
+            for (List<ResolvedMember> branch : branches) {
+                if (!conflictsWithBranch(m, branch)) {
+                    branch.add(m);
+                    placed = true;
+                    break;
+                }
             }
-            IrModel.BitfieldInfo bf = fm.bitfield;
-            DataType baseDt = sanitizeBitfieldBase(resolve(bf.base_type_id));
-            int byteWidth = baseDt.getLength();
-            if (byteWidth <= 0 || bf.bit_size <= 0 || bf.bit_offset < 0
-                    || fm.offset < 0 || fm.offset + byteWidth > struct.getLength()
-                    || bf.bit_offset + bf.bit_size > byteWidth * 8) {
-                bitfieldsFailed++;
-                continue;
-            }
-            try {
-                struct.insertBitFieldAt(fm.offset, byteWidth, bf.bit_offset, baseDt, bf.bit_size, fm.name, fm.comment);
-                bitfieldsPlaced++;
-            } catch (Exception ex) {
-                bitfieldsFailed++;
+            if (!placed) {
+                List<ResolvedMember> nb = new ArrayList<>();
+                nb.add(m);
+                branches.add(nb);
             }
         }
+
+        String unionName = sanitizeComponentName(parent.getName() + "__u_0x" + Integer.toHexString(clusterStart));
+        UnionDataType udt = new UnionDataType(cat, unionName, dtm);
+        udt.setPackingEnabled(false);
+
+        int bIdx = 0;
+        for (List<ResolvedMember> branch : branches) {
+            if (branch.size() == 1 && !branch.get(0).isBitfield && branch.get(0).offset == clusterStart) {
+                ResolvedMember m = branch.get(0);
+                try {
+                    udt.add(m.dataType, m.byteWidth, m.name, m.comment);
+                    fieldsPlaced++;
+                } catch (Exception ex) {
+                    fieldsSkipped++;
+                }
+            } else {
+                String subName = unionName + "_s" + bIdx;
+                StructureDataType sub = new StructureDataType(cat, subName, clusterSize, dtm);
+                sub.setPackingEnabled(false);
+                for (ResolvedMember m : branch) {
+                    placeMemberDirectly(sub, m, clusterStart);
+                }
+                DataType addedSub = dtm.addDataType(sub, DataTypeConflictHandler.REPLACE_HANDLER);
+                String branchFieldName = (branch.size() == 1) ? branch.get(0).name : ("variant_" + bIdx);
+                try {
+                    udt.add(addedSub, clusterSize, branchFieldName, null);
+                } catch (Exception ignored) {
+                }
+            }
+            bIdx++;
+        }
+
+        if (udt.getLength() < clusterSize) {
+            try {
+                DataType pad = new ArrayDataType(Undefined1DataType.dataType, clusterSize, 1, dtm);
+                udt.add(pad, clusterSize, "_pad_" + clusterSize, null);
+            } catch (Exception ignored) {
+            }
+        }
+
+        DataType addedUnion = dtm.addDataType(udt, DataTypeConflictHandler.REPLACE_HANDLER);
+        try {
+            parent.replaceAtOffset(
+                    clusterStart, addedUnion, clusterSize,
+                    "_u_0x" + Integer.toHexString(clusterStart),
+                    "synthesized anonymous union");
+            anonUnionsSynthesized++;
+        } catch (Exception ex) {
+            fieldsSkipped++;
+        }
+    }
+
+    private static boolean conflictsWithBranch(ResolvedMember candidate, List<ResolvedMember> branch) {
+        for (ResolvedMember existing : branch) {
+            if (candidate.isBitfield && existing.isBitfield) {
+                int cStart = candidate.offset * 8 + candidate.bitOffset;
+                int cEnd = cStart + candidate.bitSize;
+                int eStart = existing.offset * 8 + existing.bitOffset;
+                int eEnd = eStart + existing.bitSize;
+                if (cStart < eEnd && eStart < cEnd) {
+                    return true;
+                }
+            } else if (candidate.offset < existing.endOffset && existing.offset < candidate.endOffset) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static final class FlattenedMember {
@@ -579,13 +826,16 @@ public final class TypeImporter {
             case "modifier":
                 return resolve(def.target_id);
             case "array": {
+                ensureTargetUnionsPopulated(def.target_id);
                 DataType elem = sanitizeMemberDataType(resolve(def.target_id));
-                int elemLen = elem.getLength();
+                int expectedElemLen = expectedSizeOf(def.target_id);
+                int elemLen = expectedElemLen > 0 ? expectedElemLen : elem.getLength();
                 if (elemLen <= 0 || def.size <= 0) {
                     return elem;
                 }
                 int count = Math.max(1, def.size / elemLen);
-                return new ArrayDataType(elem, count, elemLen, dtm);
+                int dtElemLen = elem.getLength() > 0 ? elem.getLength() : elemLen;
+                return new ArrayDataType(elem, count, dtElemLen, dtm);
             }
             case "procedure":
             case "mfunction":
@@ -593,6 +843,52 @@ public final class TypeImporter {
             default:
                 return DataType.DEFAULT;
         }
+    }
+
+    private void ensureTargetUnionsPopulated(Integer typeId) {
+        Set<Integer> seen = new HashSet<>();
+        Integer cur = typeId;
+        while (cur != null && !seen.contains(cur)) {
+            seen.add(cur);
+            IrModel.TypeDef td = defById.get(cur);
+            if (td == null) {
+                return;
+            }
+            if ("union".equals(td.kind)) {
+                ensureCompositePopulated(td.id);
+                return;
+            }
+            if ("modifier".equals(td.kind) || "array".equals(td.kind)) {
+                cur = td.target_id;
+            } else {
+                return;
+            }
+        }
+    }
+
+    private int expectedSizeOf(Integer typeId) {
+        Set<Integer> seen = new HashSet<>();
+        Integer cur = typeId;
+        while (cur != null && !seen.contains(cur)) {
+            seen.add(cur);
+            IrModel.TypeDef td = defById.get(cur);
+            if (td == null) {
+                return 0;
+            }
+            if ("modifier".equals(td.kind)) {
+                cur = td.target_id;
+                continue;
+            }
+            if ("pointer".equals(td.kind)) {
+                return td.size > 0 ? td.size : pointerSize;
+            }
+            if ("enum".equals(td.kind)) {
+                cur = td.target_id;
+                continue;
+            }
+            return td.size;
+        }
+        return 0;
     }
 
     private FunctionDefinitionDataType buildFunctionSignature(IrModel.TypeDef def) {

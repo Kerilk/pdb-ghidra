@@ -14,6 +14,7 @@ public final class IrModel {
         public List<TypeDef> types;
         public List<TypedefEntry> typedefs;
         public List<FunctionEntry> functions;
+        public List<ThunkEntry> thunks;
         public List<GlobalEntry> globals;
         public List<PublicEntry> publics;
         public List<SourceFileEntry> source_files;
@@ -114,6 +115,15 @@ public final class IrModel {
         public List<VarEntry> locals;
     }
 
+    public static final class ThunkEntry {
+        public long rva;
+        public int size;
+        public String name;
+        public String short_name;
+        public List<String> namespace;
+        public String ordinal;
+    }
+
     public static final class VarEntry {
         public String name;
         public Integer type_id;
@@ -138,6 +148,7 @@ public final class IrModel {
         public List<String> namespace;
         public boolean is_code;
         public boolean is_function;
+        public Integer vftable_class_id;
     }
 
     public static final class SourceFileEntry {
