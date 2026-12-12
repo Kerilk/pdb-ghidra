@@ -36,6 +36,7 @@ public final class TypeImporter {
     private final Set<Integer> populatedComposites = new HashSet<>();
     private final Set<Integer> populatingComposites = new HashSet<>();
     private final Set<String> usedAnonNames = new HashSet<>();
+    private final List<Composite> synthesizedComposites = new ArrayList<>();
 
     public int enumsCreated;
     public int structsCreated;
@@ -45,6 +46,8 @@ public final class TypeImporter {
     public int vftablesCreated;
     public int typedefsCreated;
     public int typesWithSource;
+    public int compositesAligned;
+    public int structsPacked;
     public int fieldsPlaced;
     public int fieldsFlattened;
     public int fieldsSkipped;
@@ -88,6 +91,9 @@ public final class TypeImporter {
 
         monitor.setMessage("PDB IR: Pass 2 - populating composites and vftables...");
         pass2Populate(monitor);
+
+        monitor.setMessage("PDB IR: Pass 2.5 - inferring alignments and safe struct packing...");
+        pass25AlignAndPack(monitor);
 
         monitor.setMessage("PDB IR: Pass 3 - creating typedefs...");
         pass3Typedefs(monitor);
@@ -670,6 +676,9 @@ public final class TypeImporter {
                     placeMemberDirectly(sub, m, clusterStart);
                 }
                 DataType addedSub = dtm.addDataType(sub, DataTypeConflictHandler.REPLACE_HANDLER);
+                if (addedSub instanceof Composite comp) {
+                    synthesizedComposites.add(comp);
+                }
                 String branchFieldName = (branch.size() == 1) ? branch.get(0).name : ("variant_" + bIdx);
                 try {
                     udt.add(addedSub, clusterSize, branchFieldName, null);
@@ -688,6 +697,9 @@ public final class TypeImporter {
         }
 
         DataType addedUnion = dtm.addDataType(udt, DataTypeConflictHandler.REPLACE_HANDLER);
+        if (addedUnion instanceof Composite comp) {
+            synthesizedComposites.add(comp);
+        }
         try {
             parent.replaceAtOffset(
                     clusterStart, addedUnion, clusterSize,
@@ -870,6 +882,552 @@ public final class TypeImporter {
             } catch (Exception ignored) {
             }
         }
+    }
+
+    private static final int[] ALIGN_POWERS = {2, 4, 8, 16, 32, 64, 128};
+
+    private void pass25AlignAndPack(TaskMonitor monitor) throws Exception {
+        if (ir.types == null) {
+            return;
+        }
+        Map<Integer, Integer> inferredAlign = computeInferredAlignments();
+        List<Integer> bottomUpIds = computeBottomUpCompositeOrder();
+        Set<Composite> alignedSynth = new HashSet<>();
+
+        // Align synthesized variant structs first, then synthesized unions (keeping packing=false).
+        for (Composite comp : synthesizedComposites) {
+            if (comp instanceof Structure) {
+                alignSynthesizedComposite(comp, alignedSynth);
+            }
+        }
+        for (Composite comp : synthesizedComposites) {
+            if (comp instanceof Union) {
+                alignSynthesizedComposite(comp, alignedSynth);
+            }
+        }
+
+        for (int cid : bottomUpIds) {
+            monitor.checkCancelled();
+            IrModel.TypeDef td = defById.get(cid);
+            DataType raw = resolved.get(cid);
+            if (td == null || !(raw instanceof Composite comp)) {
+                continue;
+            }
+            int targetAlign = inferredAlign.getOrDefault(cid, 1);
+            int memberMax = maxDefinedMemberAlign(comp);
+            if (memberMax > targetAlign) {
+                targetAlign = memberMax;
+            }
+
+            if (comp instanceof Union u) {
+                if (targetAlign > 1 && u.getLength() > 0 && (u.getLength() % targetAlign) == 0) {
+                    try {
+                        u.setExplicitMinimumAlignment(targetAlign);
+                        compositesAligned++;
+                    } catch (Exception ignored) {
+                    }
+                }
+            } else if (comp instanceof Structure s) {
+                alignAndSafelyPackStruct(s, targetAlign);
+            }
+        }
+
+        for (Structure vft : vftables.values()) {
+            try {
+                if (vft.getAlignment() < pointerSize) {
+                    vft.setExplicitMinimumAlignment(pointerSize);
+                    compositesAligned++;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void alignSynthesizedComposite(Composite comp, Set<Composite> seen) {
+        if (comp == null || !seen.add(comp)) {
+            return;
+        }
+        int maxAlign = maxDefinedMemberAlign(comp);
+        if (maxAlign > 1) {
+            try {
+                comp.setExplicitMinimumAlignment(maxAlign);
+                compositesAligned++;
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void alignAndSafelyPackStruct(Structure s, int targetAlign) {
+        if (s.getLength() > 0 && s.getNumDefinedComponents() > 0) {
+            if (tryApplyPacking(s, targetAlign, 0)) {
+                return;
+            }
+            for (int p : new int[]{1, 2, 4}) {
+                if (targetAlign > p && tryApplyPacking(s, targetAlign, p)) {
+                    return;
+                }
+            }
+        }
+        if (targetAlign > 1 && !s.isZeroLength() && s.getLength() > 0 && (s.getLength() % targetAlign) == 0) {
+            try {
+                if (s.getAlignment() < targetAlign) {
+                    s.setExplicitMinimumAlignment(targetAlign);
+                    compositesAligned++;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private boolean tryApplyPacking(Structure s, int targetAlign, int explicitPack) {
+        int minAlign = explicitPack > 0 ? Math.min(targetAlign, explicitPack) : targetAlign;
+        StructureDataType scratch = new StructureDataType(s.getCategoryPath(), s.getName() + "__packchk", 0, dtm);
+        if (explicitPack > 0) {
+            scratch.setExplicitPackingValue(explicitPack);
+        } else {
+            scratch.setPackingEnabled(true);
+        }
+        if (minAlign > 1 && scratch.getAlignment() < minAlign) {
+            scratch.setExplicitMinimumAlignment(minAlign);
+        }
+
+        DataTypeComponent[] origComps = s.getDefinedComponents();
+        for (DataTypeComponent c : origComps) {
+            try {
+                if (c.isBitFieldComponent() && c.getDataType() instanceof BitFieldDataType bf) {
+                    scratch.addBitField(bf.getBaseDataType(), bf.getDeclaredBitSize(), c.getFieldName(), c.getComment());
+                } else {
+                    scratch.add(c.getDataType(), c.getLength(), c.getFieldName(), c.getComment());
+                }
+            } catch (Exception ex) {
+                return false;
+            }
+        }
+
+        if (!matchesExactLayout(s, scratch)) {
+            return false;
+        }
+
+        try {
+            // setPackingEnabled/setExplicitPackingValue resets explicitMinimumAlignment, so set it first.
+            if (explicitPack > 0) {
+                s.setExplicitPackingValue(explicitPack);
+            } else {
+                s.setPackingEnabled(true);
+            }
+            if (minAlign > 1 && s.getAlignment() < minAlign) {
+                s.setExplicitMinimumAlignment(minAlign);
+            }
+            structsPacked++;
+            if (s.getAlignment() > 1) {
+                compositesAligned++;
+            }
+            return true;
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    private static boolean matchesExactLayout(Structure orig, Structure candidate) {
+        if (orig.getLength() != candidate.getLength()) {
+            return false;
+        }
+        DataTypeComponent[] a = orig.getDefinedComponents();
+        DataTypeComponent[] b = candidate.getDefinedComponents();
+        if (a.length != b.length) {
+            return false;
+        }
+        for (int i = 0; i < a.length; i++) {
+            DataTypeComponent ca = a[i];
+            DataTypeComponent cb = b[i];
+            if (ca.getOffset() != cb.getOffset() || ca.getLength() != cb.getLength()
+                    || ca.isBitFieldComponent() != cb.isBitFieldComponent()) {
+                return false;
+            }
+            if (ca.isBitFieldComponent()) {
+                if (!(ca.getDataType() instanceof BitFieldDataType bfa)
+                        || !(cb.getDataType() instanceof BitFieldDataType bfb)) {
+                    return false;
+                }
+                if (bfa.getBitOffset() != bfb.getBitOffset() || bfa.getBitSize() != bfb.getBitSize()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static int maxDefinedMemberAlign(Composite comp) {
+        int max = 1;
+        for (DataTypeComponent c : comp.getDefinedComponents()) {
+            DataType dt = c.getDataType();
+            if (dt instanceof BitFieldDataType bf) {
+                dt = bf.getBaseDataType();
+            }
+            if (dt != null) {
+                int a = dt.getAlignment();
+                if (a > max) {
+                    max = a;
+                }
+            }
+        }
+        return max;
+    }
+
+    private List<Integer> computeBottomUpCompositeOrder() {
+        List<Integer> order = new ArrayList<>();
+        Set<Integer> visited = new HashSet<>();
+        Set<Integer> visiting = new HashSet<>();
+        for (IrModel.TypeDef td : ir.types) {
+            if ("union".equals(td.kind) || isStructKind(td.kind)) {
+                dfsCompositeOrder(td.id, visited, visiting, order);
+            }
+        }
+        return order;
+    }
+
+    private void dfsCompositeOrder(int id, Set<Integer> visited, Set<Integer> visiting, List<Integer> order) {
+        if (visited.contains(id) || visiting.contains(id)) {
+            return;
+        }
+        IrModel.TypeDef td = defById.get(id);
+        if (td == null || (!"union".equals(td.kind) && !isStructKind(td.kind))) {
+            return;
+        }
+        visiting.add(id);
+        if (td.bases != null) {
+            for (IrModel.BaseEntry b : td.bases) {
+                if (!b.virtual) {
+                    dfsCompositeOrder(b.type_id, visited, visiting, order);
+                }
+            }
+        }
+        if (td.fields != null) {
+            for (IrModel.FieldEntry f : td.fields) {
+                if (f.bitfield == null && f.type_id != null) {
+                    Integer leaf = unwrapCompositeLeafId(f.type_id);
+                    if (leaf != null) {
+                        dfsCompositeOrder(leaf, visited, visiting, order);
+                    }
+                }
+            }
+        }
+        visiting.remove(id);
+        visited.add(id);
+        order.add(id);
+    }
+
+    private Map<Integer, Integer> computeInferredAlignments() {
+        Map<Integer, Integer> align = new HashMap<>();
+        Set<Integer> visiting = new HashSet<>();
+        for (IrModel.TypeDef td : ir.types) {
+            computeNaturalAlign(td.id, align, visiting);
+        }
+
+        // Track structs that use #pragma pack (a field at an offset not divisible by its natural alignment)
+        Set<Integer> pragmaPackedStructs = new HashSet<>();
+        Map<Integer, Set<Integer>> observedOffsetsByComposite = new HashMap<>();
+
+        for (IrModel.TypeDef td : ir.types) {
+            if (!isStructKind(td.kind) || td.size <= 0) {
+                continue;
+            }
+            boolean packedDown = false;
+            if (td.bases != null) {
+                for (IrModel.BaseEntry b : td.bases) {
+                    if (b.virtual) {
+                        continue;
+                    }
+                    int ba = align.getOrDefault(b.type_id, 1);
+                    if (ba > 1 && (b.offset % ba) != 0) {
+                        packedDown = true;
+                        break;
+                    }
+                }
+            }
+            if (!packedDown && td.fields != null) {
+                for (IrModel.FieldEntry f : td.fields) {
+                    if (f.bitfield != null || f.type_id == null) {
+                        continue;
+                    }
+                    int fa = computeNaturalAlign(f.type_id, align, visiting);
+                    if (fa > 1 && (f.offset % fa) != 0) {
+                        packedDown = true;
+                        break;
+                    }
+                }
+            }
+            if (packedDown) {
+                pragmaPackedStructs.add(td.id);
+            } else {
+                if (td.bases != null) {
+                    for (IrModel.BaseEntry b : td.bases) {
+                        if (!b.virtual) {
+                            observedOffsetsByComposite.computeIfAbsent(b.type_id, k -> new HashSet<>()).add(b.offset);
+                        }
+                    }
+                }
+                if (td.fields != null) {
+                    for (IrModel.FieldEntry f : td.fields) {
+                        if (f.bitfield == null && f.type_id != null) {
+                            Integer leaf = unwrapCompositeLeafId(f.type_id);
+                            if (leaf != null) {
+                                observedOffsetsByComposite.computeIfAbsent(leaf, k -> new HashSet<>()).add(f.offset);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Infer __declspec(align(N)) from trailing struct padding and inter-field alignment gaps
+        for (IrModel.TypeDef td : ir.types) {
+            if (!isStructKind(td.kind) || td.size <= 0 || pragmaPackedStructs.contains(td.id)) {
+                continue;
+            }
+            List<int[]> spans = buildSortedNonBitfieldSpans(td);
+            int prevEnd = 0;
+            for (int[] sp : spans) {
+                int start = sp[0];
+                int end = sp[1];
+                int targetCid = sp[2];
+                if (start > prevEnd && targetCid > 0) {
+                    int gapAlign = smallestAlignForGap(prevEnd, start);
+                    if (gapAlign > 1) {
+                        raiseAlignIfConsistent(targetCid, gapAlign, align, observedOffsetsByComposite);
+                    }
+                }
+                if (end > prevEnd) {
+                    prevEnd = end;
+                }
+            }
+            if (prevEnd > 0 && prevEnd < td.size) {
+                int tailAlign = smallestAlignForGap(prevEnd, td.size);
+                if (tailAlign > 1) {
+                    raiseAlignIfConsistent(td.id, tailAlign, align, observedOffsetsByComposite);
+                }
+            }
+        }
+
+        // Propagate raised alignments upward through bases and fields to fixed point
+        for (int pass = 0; pass < 8; pass++) {
+            boolean changed = false;
+            for (IrModel.TypeDef td : ir.types) {
+                if (!"union".equals(td.kind) && !isStructKind(td.kind)) {
+                    continue;
+                }
+                int cur = align.getOrDefault(td.id, 1);
+                int max = cur;
+                if (td.vftable_offset != null && pointerSize > max) {
+                    max = pointerSize;
+                }
+                if (td.bases != null) {
+                    for (IrModel.BaseEntry b : td.bases) {
+                        if (!b.virtual) {
+                            int ba = align.getOrDefault(b.type_id, 1);
+                            if (ba > max) {
+                                max = ba;
+                            }
+                        }
+                    }
+                }
+                if (td.fields != null) {
+                    for (IrModel.FieldEntry f : td.fields) {
+                        int fa;
+                        if (f.bitfield != null) {
+                            fa = computeNaturalAlign(f.bitfield.base_type_id, align, visiting);
+                        } else if (f.type_id != null) {
+                            Integer leaf = unwrapCompositeLeafId(f.type_id);
+                            fa = leaf != null ? align.getOrDefault(leaf, 1) : computeNaturalAlign(f.type_id, align, visiting);
+                        } else {
+                            fa = 1;
+                        }
+                        if (fa > max) {
+                            max = fa;
+                        }
+                    }
+                }
+                if (max > cur) {
+                    align.put(td.id, max);
+                    changed = true;
+                }
+            }
+            if (!changed) {
+                break;
+            }
+        }
+        return align;
+    }
+
+    private List<int[]> buildSortedNonBitfieldSpans(IrModel.TypeDef td) {
+        List<int[]> spans = new ArrayList<>();
+        if (td.bases != null) {
+            for (IrModel.BaseEntry b : td.bases) {
+                if (!b.virtual) {
+                    int blen = expectedSizeOf(b.type_id);
+                    if (blen > 0 && b.offset >= 0 && b.offset + blen <= td.size) {
+                        spans.add(new int[]{b.offset, b.offset + blen, b.type_id});
+                    }
+                }
+            }
+        }
+        if (td.vftable_offset != null) {
+            spans.add(new int[]{td.vftable_offset, td.vftable_offset + pointerSize, -1});
+        }
+        if (td.fields != null) {
+            for (IrModel.FieldEntry f : td.fields) {
+                if (f.bitfield == null && f.type_id != null) {
+                    int flen = expectedSizeOf(f.type_id);
+                    Integer leaf = unwrapCompositeLeafId(f.type_id);
+                    int targetCid = leaf != null ? leaf : -1;
+                    if (flen > 0 && f.offset >= 0 && f.offset + flen <= td.size) {
+                        spans.add(new int[]{f.offset, f.offset + flen, targetCid});
+                    }
+                } else if (f.bitfield != null) {
+                    int blen = expectedSizeOf(f.bitfield.base_type_id);
+                    if (blen > 0 && f.offset >= 0 && f.offset + blen <= td.size) {
+                        spans.add(new int[]{f.offset, f.offset + blen, -1});
+                    }
+                }
+            }
+        }
+        spans.sort(Comparator.comparingInt((int[] a) -> a[0]).thenComparingInt(a -> a[1]));
+        return spans;
+    }
+
+    private static int smallestAlignForGap(int prevEnd, int targetOffset) {
+        for (int a : ALIGN_POWERS) {
+            int rounded = ((prevEnd + a - 1) / a) * a;
+            if (rounded == targetOffset) {
+                return a;
+            }
+        }
+        return 1;
+    }
+
+    private void raiseAlignIfConsistent(
+            int cid,
+            int candidateAlign,
+            Map<Integer, Integer> align,
+            Map<Integer, Set<Integer>> observedOffsetsByComposite) {
+        int cur = align.getOrDefault(cid, 1);
+        if (candidateAlign <= cur) {
+            return;
+        }
+        IrModel.TypeDef target = defById.get(cid);
+        if (target == null || target.size <= 0 || (target.size % candidateAlign) != 0) {
+            return;
+        }
+        Set<Integer> offsets = observedOffsetsByComposite.get(cid);
+        if (offsets != null) {
+            for (int off : offsets) {
+                if ((off % candidateAlign) != 0) {
+                    return;
+                }
+            }
+        }
+        align.put(cid, candidateAlign);
+    }
+
+    private Integer unwrapCompositeLeafId(Integer typeId) {
+        Set<Integer> seen = new HashSet<>();
+        Integer cur = typeId;
+        while (cur != null && seen.add(cur)) {
+            IrModel.TypeDef td = defById.get(cur);
+            if (td == null) {
+                return null;
+            }
+            if ("modifier".equals(td.kind) || "array".equals(td.kind)) {
+                cur = td.target_id;
+                continue;
+            }
+            if ("union".equals(td.kind) || isStructKind(td.kind)) {
+                return td.id;
+            }
+            return null;
+        }
+        return null;
+    }
+
+    private int computeNaturalAlign(Integer typeId, Map<Integer, Integer> cache, Set<Integer> visiting) {
+        if (typeId == null || typeId == 0) {
+            return 1;
+        }
+        Integer cached = cache.get(typeId);
+        if (cached != null) {
+            return cached;
+        }
+        if (visiting.contains(typeId)) {
+            return 1;
+        }
+        IrModel.TypeDef td = defById.get(typeId);
+        if (td == null) {
+            return 1;
+        }
+        visiting.add(typeId);
+        int a;
+        try {
+            if ("primitive".equals(td.kind)) {
+                int sz = td.pointer ? pointerSize : td.size;
+                a = clampPow2Align(sz);
+            } else if ("pointer".equals(td.kind)) {
+                a = clampPow2Align(pointerSize);
+            } else if ("modifier".equals(td.kind) || "array".equals(td.kind) || "enum".equals(td.kind)) {
+                a = computeNaturalAlign(td.target_id, cache, visiting);
+            } else if ("union".equals(td.kind) || isStructKind(td.kind)) {
+                int simd = simdIntrinsicAlign(td.short_name);
+                if (simd > 0) {
+                    a = simd;
+                } else {
+                    int mx = 1;
+                    if (td.vftable_offset != null) {
+                        mx = Math.max(mx, clampPow2Align(pointerSize));
+                    }
+                    if (td.bases != null) {
+                        for (IrModel.BaseEntry b : td.bases) {
+                            if (!b.virtual) {
+                                mx = Math.max(mx, computeNaturalAlign(b.type_id, cache, visiting));
+                            }
+                        }
+                    }
+                    if (td.fields != null) {
+                        for (IrModel.FieldEntry f : td.fields) {
+                            int fa = (f.bitfield != null)
+                                    ? computeNaturalAlign(f.bitfield.base_type_id, cache, visiting)
+                                    : computeNaturalAlign(f.type_id, cache, visiting);
+                            mx = Math.max(mx, fa);
+                        }
+                    }
+                    a = mx;
+                }
+            } else {
+                a = 1;
+            }
+        } finally {
+            visiting.remove(typeId);
+        }
+        cache.put(typeId, a);
+        return a;
+    }
+
+    private static int clampPow2Align(int size) {
+        if (size <= 1) return 1;
+        if (size <= 2) return 2;
+        if (size <= 4) return 4;
+        return 8;
+    }
+
+    private static int simdIntrinsicAlign(String shortName) {
+        if (shortName == null || shortName.isEmpty()) {
+            return 0;
+        }
+        return switch (shortName) {
+            case "__vector4", "__m128", "__m128i", "__m128d" -> 16;
+            case "__m256", "__m256i", "__m256d" -> 32;
+            case "__m512", "__m512i", "__m512d" -> 64;
+            case "__m64" -> 8;
+            default -> 0;
+        };
     }
 
     private void pass3Typedefs(TaskMonitor monitor) throws Exception {

@@ -75,10 +75,10 @@ public class ImportPdbIr extends GhidraScript {
         long tEnd = System.nanoTime();
 
         println(String.format(Locale.ROOT,
-                "ImportPdbIr finished in %.2fs (JSON %.2fs): enums=%d structs=%d unions=%d (anonSynth=%d padded=%d) vftables=%d typedefs=%d typeSources=%d groupByFile=%s | "
+                "ImportPdbIr finished in %.2fs (JSON %.2fs): enums=%d structs=%d unions=%d (anonSynth=%d padded=%d aligned=%d packed=%d) vftables=%d typedefs=%d typeSources=%d groupByFile=%s | "
                         + "fields(placed=%d flattened=%d skipped=%d) bitfields(placed=%d failed=%d) | "
                         + "funcs(created=%d updated=%d typed=%d thiscall=%d varargs=%d skipped=%d) thunks=%d | "
-                        + "globals(labeled=%d typed=%d skipped=%d) publics=%d vftablesTyped=%d | "
+                        + "globals(labeled=%d typed=%d skipped=%d) publics=%d (demangled=%d strTyped=%d) vftablesTyped=%d | "
                         + "files=%d lines(added=%d skipped=%d)",
                 (tEnd - t0) / 1e9,
                 (tParse - t0) / 1e9,
@@ -87,6 +87,8 @@ public class ImportPdbIr extends GhidraScript {
                 typeImporter.unionsCreated,
                 typeImporter.anonUnionsSynthesized,
                 typeImporter.unionsPadded,
+                typeImporter.compositesAligned,
+                typeImporter.structsPacked,
                 typeImporter.vftablesCreated,
                 typeImporter.typedefsCreated,
                 typeImporter.typesWithSource,
@@ -107,6 +109,8 @@ public class ImportPdbIr extends GhidraScript {
                 symbolImporter.globalsTyped,
                 symbolImporter.globalsSkipped,
                 symbolImporter.publicsLabeled,
+                symbolImporter.publicsDemangled,
+                symbolImporter.publicStringsTyped,
                 symbolImporter.vftablesTyped,
                 lineImporter.filesRegistered,
                 lineImporter.linesAdded,

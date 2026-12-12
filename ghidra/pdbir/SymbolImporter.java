@@ -1,5 +1,10 @@
 package pdbir;
 
+import ghidra.app.util.demangler.DemangledObject;
+import ghidra.app.util.demangler.DemangledString;
+import ghidra.app.util.demangler.microsoft.MicrosoftDemangler;
+import ghidra.app.util.demangler.microsoft.MicrosoftDemanglerOptions;
+import ghidra.app.util.demangler.microsoft.MicrosoftMangledContext;
 import ghidra.program.database.data.DataTypeUtilities;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
@@ -45,6 +50,8 @@ public final class SymbolImporter {
     private final Map<String, Namespace> nsCache = new HashMap<>();
     private final Set<String> classScopedPaths = new HashSet<>();
     private final Set<Long> occupiedFunctionStarts = new HashSet<>();
+    private final MicrosoftDemangler demangler;
+    private final MicrosoftDemanglerOptions demanglerOpts;
 
     public int functionsCreated;
     public int functionsUpdated;
@@ -58,6 +65,8 @@ public final class SymbolImporter {
     public int globalsTyped;
     public int globalsSkipped;
     public int publicsLabeled;
+    public int publicsDemangled;
+    public int publicStringsTyped;
     public int publicsSkipped;
     public int vftablesTyped;
 
@@ -69,6 +78,11 @@ public final class SymbolImporter {
         this.funcMgr = program.getFunctionManager();
         this.memory = program.getMemory();
         this.imageBase = program.getImageBase();
+        this.demangler = new MicrosoftDemangler();
+        this.demanglerOpts = demangler.createDefaultOptions();
+        this.demanglerOpts.setApplySignature(false);
+        this.demanglerOpts.setDoDisassembly(false);
+        this.demanglerOpts.setApplyCallingConvention(false);
     }
 
     public void importAll(TaskMonitor monitor) throws Exception {
@@ -371,31 +385,54 @@ public final class SymbolImporter {
                 publicsSkipped++;
                 continue;
             }
+            Structure vft = (p.vftable_class_id != null && !blk.isExecute()) ? types.getVftable(p.vftable_class_id) : null;
+            int vlen = vft != null ? vft.getLength() : 0;
+            boolean canTypeVft = false;
+            if (vlen > 0) {
+                Address end = addr.add(vlen - 1);
+                canTypeVft = end.compareTo(blk.getEnd()) <= 0 && DataUtilities.isUndefinedRange(program, addr, end);
+            }
+
             Symbol primary = symTab.getPrimarySymbol(addr);
             if (primary == null || primary.getSource() == SourceType.DEFAULT) {
-                Namespace ns = resolveNamespace(p.namespace);
-                String name = sanitizeSymbolName(p.short_name, "pub_" + Long.toHexString(p.rva));
-                try {
-                    Symbol s = symTab.createLabel(addr, name, ns, SourceType.IMPORTED);
-                    s.setPrimary();
-                    publicsLabeled++;
-                } catch (Exception ex) {
-                    publicsSkipped++;
+                boolean labeled = false;
+                if (p.name != null && p.name.startsWith("?")) {
+                    try {
+                        MicrosoftMangledContext ctx = demangler.createMangledContext(p.name, demanglerOpts, program, addr);
+                        DemangledObject demObj = demangler.demangle(ctx);
+                        if (demObj != null && !(demObj instanceof DemangledString && blk.isExecute())) {
+                            boolean applied = demObj.applyTo(program, addr, demanglerOpts, monitor);
+                            Symbol after = symTab.getPrimarySymbol(addr);
+                            if (applied && after != null && after.getSource() != SourceType.DEFAULT) {
+                                publicsLabeled++;
+                                publicsDemangled++;
+                                if (demObj instanceof DemangledString && program.getListing().getDataAt(addr) != null) {
+                                    publicStringsTyped++;
+                                }
+                                labeled = true;
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (!labeled) {
+                    Namespace ns = resolveNamespace(p.namespace);
+                    String name = sanitizeSymbolName(p.short_name, "pub_" + Long.toHexString(p.rva));
+                    try {
+                        Symbol s = symTab.createLabel(addr, name, ns, SourceType.IMPORTED);
+                        s.setPrimary();
+                        publicsLabeled++;
+                    } catch (Exception ex) {
+                        publicsSkipped++;
+                    }
                 }
             }
 
-            if (p.vftable_class_id != null && !blk.isExecute()) {
-                Structure vft = types.getVftable(p.vftable_class_id);
-                int vlen = vft != null ? vft.getLength() : 0;
-                if (vlen > 0) {
-                    Address end = addr.add(vlen - 1);
-                    if (end.compareTo(blk.getEnd()) <= 0 && DataUtilities.isUndefinedRange(program, addr, end)) {
-                        try {
-                            DataUtilities.createData(program, addr, vft, vlen, ClearDataMode.CLEAR_ALL_UNDEFINED_CONFLICT_DATA);
-                            vftablesTyped++;
-                        } catch (Exception ignored) {
-                        }
-                    }
+            if (canTypeVft) {
+                try {
+                    DataUtilities.createData(program, addr, vft, vlen, ClearDataMode.CLEAR_ALL_CONFLICT_DATA);
+                    vftablesTyped++;
+                } catch (Exception ignored) {
                 }
             }
         }
