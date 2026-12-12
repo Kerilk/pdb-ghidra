@@ -3,4 +3,6 @@
 *.rep/
 *.log
 *.class
+*.sla
+*.zip
 /tmp/

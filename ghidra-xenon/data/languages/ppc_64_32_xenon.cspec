@@ -1,0 +1,321 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<compiler_spec>
+  <global>
+    <range space="ram"/>
+  </global>
+  <data_organization>
+    <pointer_size value="4"/>
+    <size_alignment_map>
+      <entry size="1" alignment="1"/>
+      <entry size="2" alignment="2"/>
+      <entry size="4" alignment="4"/>
+      <entry size="8" alignment="8"/>
+      <entry size="16" alignment="16"/>
+    </size_alignment_map>
+  </data_organization>
+  <aggressivetrim signext="true"/>
+  <stackpointer register="r1" space="ram"/>
+  <default_proto>
+    <prototype name="__stdcall" extrapop="0" stackshift="0">
+      <input>
+        <pentry minsize="16" maxsize="16" storage="vector">
+          <register name="vs33"/>
+        </pentry>
+        <pentry minsize="16" maxsize="16" storage="vector">
+          <register name="vs34"/>
+        </pentry>
+        <pentry minsize="16" maxsize="16" storage="vector">
+          <register name="vs35"/>
+        </pentry>
+        <pentry minsize="16" maxsize="16" storage="vector">
+          <register name="vs36"/>
+        </pentry>
+        <pentry minsize="16" maxsize="16" storage="vector">
+          <register name="vs37"/>
+        </pentry>
+        <pentry minsize="16" maxsize="16" storage="vector">
+          <register name="vs38"/>
+        </pentry>
+        <pentry minsize="16" maxsize="16" storage="vector">
+          <register name="vs39"/>
+        </pentry>
+        <pentry minsize="16" maxsize="16" storage="vector">
+          <register name="vs40"/>
+        </pentry>
+        <pentry minsize="16" maxsize="16" storage="vector">
+          <register name="vs41"/>
+        </pentry>
+        <pentry minsize="16" maxsize="16" storage="vector">
+          <register name="vs42"/>
+        </pentry>
+        <pentry minsize="16" maxsize="16" storage="vector">
+          <register name="vs43"/>
+        </pentry>
+        <pentry minsize="16" maxsize="16" storage="vector">
+          <register name="vs44"/>
+        </pentry>
+        <pentry minsize="16" maxsize="16" storage="vector">
+          <register name="vs45"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float" extension="float">
+          <register name="f1"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float" extension="float">
+          <register name="f2"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float" extension="float">
+          <register name="f3"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float" extension="float">
+          <register name="f4"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float" extension="float">
+          <register name="f5"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float" extension="float">
+          <register name="f6"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float" extension="float">
+          <register name="f7"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float" extension="float">
+          <register name="f8"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float" extension="float">
+          <register name="f9"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float" extension="float">
+          <register name="f10"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float" extension="float">
+          <register name="f11"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float" extension="float">
+          <register name="f12"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float" extension="float">
+          <register name="f13"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="sign">
+          <register name="r3"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="sign">
+          <register name="r4"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="sign">
+          <register name="r5"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="sign">
+          <register name="r6"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="sign">
+          <register name="r7"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="sign">
+          <register name="r8"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="sign">
+          <register name="r9"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="sign">
+          <register name="r10"/>
+        </pentry>
+        <pentry minsize="1" maxsize="500" align="4">
+          <addr offset="0x54" space="stack"/>
+        </pentry>
+        <rule>
+          <datatype name="struct" minsize="16" maxsize="16"/>
+          <consume storage="vector"/>
+        </rule>
+        <rule>
+          <datatype name="union" minsize="16" maxsize="16"/>
+          <consume storage="vector"/>
+        </rule>
+        <rule>
+          <datatype name="float"/>
+          <consume storage="float"/>
+        </rule>
+        <rule>
+          <datatype name="struct" minsize="17"/>
+          <convert_to_ptr/>
+        </rule>
+        <rule>
+          <datatype name="union" minsize="17"/>
+          <convert_to_ptr/>
+        </rule>
+        <rule>
+          <datatype name="any"/>
+          <join align="true"/>
+        </rule>
+      </input>
+      <output>
+        <pentry minsize="16" maxsize="16" storage="vector">
+          <register name="vs33"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" storage="float" extension="float">
+          <register name="f1"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="sign">
+          <register name="r3"/>
+        </pentry>
+        <rule>
+          <datatype name="struct" minsize="16" maxsize="16"/>
+          <consume storage="vector"/>
+        </rule>
+        <rule>
+          <datatype name="union" minsize="16" maxsize="16"/>
+          <consume storage="vector"/>
+        </rule>
+        <rule>
+          <datatype name="float"/>
+          <consume storage="float"/>
+        </rule>
+        <rule>
+          <datatype name="struct" minsize="17"/>
+          <hidden_return/>
+        </rule>
+        <rule>
+          <datatype name="union" minsize="17"/>
+          <hidden_return/>
+        </rule>
+        <rule>
+          <datatype name="any"/>
+          <join/>
+        </rule>
+      </output>
+      <unaffected>
+        <register name="r1"/>
+        <register name="r13"/>
+        <register name="r14"/>
+        <register name="r15"/>
+        <register name="r16"/>
+        <register name="r17"/>
+        <register name="r18"/>
+        <register name="r19"/>
+        <register name="r20"/>
+        <register name="r21"/>
+        <register name="r22"/>
+        <register name="r23"/>
+        <register name="r24"/>
+        <register name="r25"/>
+        <register name="r26"/>
+        <register name="r27"/>
+        <register name="r28"/>
+        <register name="r29"/>
+        <register name="r30"/>
+        <register name="r31"/>
+        <register name="f14"/>
+        <register name="f15"/>
+        <register name="f16"/>
+        <register name="f17"/>
+        <register name="f18"/>
+        <register name="f19"/>
+        <register name="f20"/>
+        <register name="f21"/>
+        <register name="f22"/>
+        <register name="f23"/>
+        <register name="f24"/>
+        <register name="f25"/>
+        <register name="f26"/>
+        <register name="f27"/>
+        <register name="f28"/>
+        <register name="f29"/>
+        <register name="f30"/>
+        <register name="f31"/>
+        <register name="vs46"/>
+        <register name="vs47"/>
+        <register name="vs48"/>
+        <register name="vs49"/>
+        <register name="vs50"/>
+        <register name="vs51"/>
+        <register name="vs52"/>
+        <register name="vs53"/>
+        <register name="vs54"/>
+        <register name="vs55"/>
+        <register name="vs56"/>
+        <register name="vs57"/>
+        <register name="vs58"/>
+        <register name="vs59"/>
+        <register name="vs60"/>
+        <register name="vs61"/>
+        <register name="vs62"/>
+        <register name="vs63"/>
+        <register name="v64"/>
+        <register name="v65"/>
+        <register name="v66"/>
+        <register name="v67"/>
+        <register name="v68"/>
+        <register name="v69"/>
+        <register name="v70"/>
+        <register name="v71"/>
+        <register name="v72"/>
+        <register name="v73"/>
+        <register name="v74"/>
+        <register name="v75"/>
+        <register name="v76"/>
+        <register name="v77"/>
+        <register name="v78"/>
+        <register name="v79"/>
+        <register name="v80"/>
+        <register name="v81"/>
+        <register name="v82"/>
+        <register name="v83"/>
+        <register name="v84"/>
+        <register name="v85"/>
+        <register name="v86"/>
+        <register name="v87"/>
+        <register name="v88"/>
+        <register name="v89"/>
+        <register name="v90"/>
+        <register name="v91"/>
+        <register name="v92"/>
+        <register name="v93"/>
+        <register name="v94"/>
+        <register name="v95"/>
+        <register name="v96"/>
+        <register name="v97"/>
+        <register name="v98"/>
+        <register name="v99"/>
+        <register name="v100"/>
+        <register name="v101"/>
+        <register name="v102"/>
+        <register name="v103"/>
+        <register name="v104"/>
+        <register name="v105"/>
+        <register name="v106"/>
+        <register name="v107"/>
+        <register name="v108"/>
+        <register name="v109"/>
+        <register name="v110"/>
+        <register name="v111"/>
+        <register name="v112"/>
+        <register name="v113"/>
+        <register name="v114"/>
+        <register name="v115"/>
+        <register name="v116"/>
+        <register name="v117"/>
+        <register name="v118"/>
+        <register name="v119"/>
+        <register name="v120"/>
+        <register name="v121"/>
+        <register name="v122"/>
+        <register name="v123"/>
+        <register name="v124"/>
+        <register name="v125"/>
+        <register name="v126"/>
+        <register name="v127"/>
+        <register name="cr2"/>
+        <register name="cr3"/>
+        <register name="cr4"/>
+      </unaffected>
+    </prototype>
+  </default_proto>
+  <callfixup name="get_pc_thunk_lr">
+    <target name="__get_pc_thunk_lr"/>
+    <pcode>
+      <body><![CDATA[
+      LR = inst_dest + 4;
+      ]]></body>
+    </pcode>
+  </callfixup>
+</compiler_spec>

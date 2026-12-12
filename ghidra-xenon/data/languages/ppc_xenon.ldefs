@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<language_definitions>
+  <language processor="PowerPC"
+            endian="big"
+            size="32"
+            variant="Xenon-32addr"
+            version="1.0"
+            slafile="ppc_64_xenon_be.sla"
+            processorspec="ppc_64_xenon.pspec"
+            id="PowerPC:BE:64:Xenon-32addr">
+    <description>Xbox 360 Xenon PowerPC 64-bit big endian w/VMX128 and 32-bit addressing</description>
+    <truncate_space space="ram" size="4"/>
+    <compiler name="default" spec="ppc_64_32_xenon.cspec" id="default"/>
+    <compiler name="Visual Studio" spec="ppc_64_32_xenon.cspec" id="windows"/>
+    <external_name tool="gnu" name="powerpc:common64"/>
+    <external_name tool="IDA-PRO" name="ppc"/>
+    <external_name tool="DWARF.register.mapping.file" name="ppc.dwarf"/>
+  </language>
+</language_definitions>

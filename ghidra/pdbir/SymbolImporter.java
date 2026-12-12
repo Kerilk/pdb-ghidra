@@ -17,6 +17,7 @@ import ghidra.program.model.data.ParameterDefinition;
 import ghidra.program.model.data.Pointer;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Function.FunctionUpdateType;
+import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.listing.GhidraClass;
 import ghidra.program.model.listing.ParameterImpl;
@@ -186,6 +187,23 @@ public final class SymbolImporter {
                     if (!fn.isThunk()) {
                         fn.setName(name, SourceType.IMPORTED);
                         fn.setParentNamespace(ns);
+                        if (f.size > 0 && fn.getBody().getNumAddresses() < f.size) {
+                            Address end = addr.add(f.size - 1);
+                            if (end.compareTo(blk.getEnd()) > 0) {
+                                end = blk.getEnd();
+                            }
+                            FunctionIterator after = funcMgr.getFunctions(addr.add(1), true);
+                            if (after.hasNext()) {
+                                Function nextFn = after.next();
+                                Address beforeNext = nextFn.getEntryPoint().previous();
+                                if (beforeNext != null && beforeNext.compareTo(addr) >= 0 && beforeNext.compareTo(end) < 0) {
+                                    end = beforeNext;
+                                }
+                            }
+                            if (end.compareTo(addr) >= 0) {
+                                fn.setBody(new AddressSet(addr, end));
+                            }
+                        }
                     }
                     functionsUpdated++;
                 } catch (Exception ignored) {

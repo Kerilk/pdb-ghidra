@@ -10,6 +10,7 @@ via ImportPdbIr.java.
 
 Options:
   --analyze           Run Ghidra auto-analysis after PDB import (default: -noanalysis)
+  --xenon             Switch program language to PowerPC:BE:64:Xenon-32addr before PDB import
   --no-lines          Skip C13 source/line map import
   --no-flatten        Disable flattening of anonymous nested structs inside parent structs
   --group-by-file     Place types in folders named after their defining header/source file (including extension)
@@ -35,6 +36,7 @@ PROJECT_NAME="$4"
 shift 4
 
 ANALYZE=0
+XENON=0
 NO_LINES=0
 NO_FLATTEN=0
 GROUP_BY_FILE=""
@@ -43,6 +45,7 @@ IR_OUT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --analyze)          ANALYZE=1; shift ;;
+    --xenon)            XENON=1; shift ;;
     --no-lines)         NO_LINES=1; shift ;;
     --no-flatten)       NO_FLATTEN=1; shift ;;
     --group-by-file)    GROUP_BY_FILE="--group-by-file"; shift ;;
@@ -102,8 +105,11 @@ HEADLESS_ARGS=(
   "$PROJECT_DIR" "$PROJECT_NAME"
   -import "$BINARY_PATH"
   -scriptPath "$REPO_ROOT/ghidra"
-  -postScript "${POST_ARGS[@]}"
 )
+if [[ "$XENON" -eq 1 ]]; then
+  HEADLESS_ARGS+=(-preScript SwitchToXenon.java)
+fi
+HEADLESS_ARGS+=(-postScript "${POST_ARGS[@]}")
 if [[ "$ANALYZE" -eq 0 ]]; then
   HEADLESS_ARGS+=(-noanalysis)
 fi
