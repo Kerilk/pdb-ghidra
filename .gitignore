@@ -1,0 +1,6 @@
+*.json
+*.gpr
+*.rep/
+*.log
+*.class
+/tmp/
