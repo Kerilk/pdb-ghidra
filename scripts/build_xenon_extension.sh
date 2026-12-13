@@ -81,8 +81,42 @@ lines = open(alt_src, "r", encoding="utf-8").readlines()
 cut = next((i for i, ln in enumerate(lines) if "# 2.07 additions" in ln), None)
 if cut is None:
     raise RuntimeError("Could not find '# 2.07 additions' marker in altivec.sinc")
+
+replaced_altivec = {
+    "vaddfp", "vsubfp", "vmaddfp", "vnmsubfp", "vmaxfp", "vminfp",
+    "vrefp", "vrsqrtefp", "vrfim", "vrfin", "vrfip", "vrfiz",
+    "vcfux", "vcfsx", "vctuxs", "vctsxs",
+    "vcmpeqfp", "vcmpeqfp.", "vcmpgefp", "vcmpgefp.", "vcmpgtfp", "vcmpgtfp.",
+    "vcmpequw", "vcmpequw.",
+    "vand", "vandc", "vnor", "vor", "vxor", "vsel",
+    "vspltw", "vspltisw", "vmrghw", "vmrglw", "vslw", "vsrw", "vsraw", "vrlw",
+}
+stripped = set()
+alt_out = []
+i = 0
+while i < cut:
+    ln = lines[i]
+    if ln.startswith(":"):
+        mnem = ln[1:].split()[0]
+        if mnem in replaced_altivec:
+            stripped.add(mnem)
+            depth = 0
+            saw_open = False
+            while i < cut:
+                depth += lines[i].count("{") - lines[i].count("}")
+                if "{" in lines[i]:
+                    saw_open = True
+                i += 1
+                if saw_open and depth <= 0:
+                    break
+            continue
+    alt_out.append(ln)
+    i += 1
+if stripped != replaced_altivec:
+    missing = sorted(replaced_altivec - stripped)
+    raise RuntimeError(f"Expected 38 AltiVec constructors to strip, missing: {missing}")
 with open(alt_dst, "w", encoding="utf-8", newline="\n") as f:
-    f.writelines(lines[:cut])
+    f.writelines(alt_out)
 
 com_lines = open(com_src, "r", encoding="utf-8").readlines()
 tok_text = open(tok_src, "r", encoding="utf-8").read()
