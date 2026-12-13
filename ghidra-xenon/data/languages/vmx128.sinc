@@ -93,18 +93,8 @@ VSL_ODD_SH: "13" is VX128_5_SH=13 { local s:1 = 13; export s; }
 VSL_ODD_SH: "14" is VX128_5_SH=14 { local s:1 = 14; export s; }
 VSL_ODD_SH: "15" is VX128_5_SH=15 { local s:1 = 15; export s; }
 
-# Non-inline unpack types for vupkd3d128 (types 0, 2, 4, 6, 7)
-VUPK_OTHER_TYPE: "" is VX128_3_UIMM_TYPE=0 {}
-VUPK_OTHER_TYPE: "" is VX128_3_UIMM_TYPE=2 {}
-VUPK_OTHER_TYPE: "" is VX128_3_UIMM_TYPE=4 {}
-VUPK_OTHER_TYPE: "" is VX128_3_UIMM_TYPE=6 {}
-VUPK_OTHER_TYPE: "" is VX128_3_UIMM_TYPE=7 {}
-
-# Pcodeops retained only for runtime permute, D3D pack/unpack, fp16, and log2/exp2 instructions
+# Pcodeops retained only for runtime permute and log2/exp2 instructions
 define pcodeop vmx_vperm;
-define pcodeop vmx_vpkd3d;
-define pcodeop vmx_vupkd3d;
-define pcodeop vmx_f16_to_f32;
 define pcodeop vmx_vexptefp;
 define pcodeop vmx_vlogefp;
 
@@ -700,6 +690,34 @@ macro vmx_sat_u32_to_u16(dst, src) {
 	local hi:4 = 0:4 - zext(s > 0x0000ffff:4);
 	local tmp:4 = s | hi;
 	dst = tmp:2;
+}
+
+macro vmx_pkd3d_insert32(vd, p32, pack, shift) {
+	local sh:4 = zext(shift) << 5;
+	local v16:16 = zext(p32);
+	local m4:4 = 0xffffffff:4;
+	local m16:16 = zext(m4);
+	local p:1 = pack;
+	local merge:1 = (p == 1:1) | (p == 2:1);
+	local z:16 = 0;
+	local mz:16 = zext(merge);
+	local keep:16 = z - mz;
+	local d:16 = vd;
+	vd = ((d & keep) & ~(m16 << sh)) | (v16 << sh);
+}
+
+macro vmx_pkd3d_insert64(vd, p64, pack, shift) {
+	local sh:4 = zext(shift) << 5;
+	local v16:16 = zext(p64);
+	local m8:8 = 0xffffffffffffffff:8;
+	local m16:16 = zext(m8);
+	local p:1 = pack;
+	local merge:1 = (p == 1:1) | (p == 2:1);
+	local z:16 = 0;
+	local mz:16 = zext(merge);
+	local keep:16 = z - mz;
+	local d:16 = vd;
+	vd = ((d & keep) & ~(m16 << sh)) | (v16 << sh);
 }
 
 # ============================================================
@@ -1478,8 +1496,70 @@ macro vmx_sat_u32_to_u16(dst, src) {
 # OP=6 VX128_4 D3D Pack & Rotate-Insert
 # ============================================================
 
-:vpkd3d128 VD128,VB128,VX128_4_IMM,VX128_4_Z is OP=6 & VX128_4_XO4_5=1 & VX128_4_XO8_10=6 & VD128 & VB128 & VX128_4_IMM & VX128_4_Z {
-	VD128 = vmx_vpkd3d(VB128, VX128_4_IMM:1, VX128_4_Z:1);
+:vpkd3d128 VD128,VB128,VX128_4_IMM,VX128_4_Z is OP=6 & VX128_4_XO4_5=1 & VX128_4_XO8_10=6 & VD128 & VB128 & VX128_4_IMM & VX128_3_UIMM_TYPE=0 & VX128_3_UIMM_LO2 & VX128_4_Z {
+	local b:16 = VB128;
+	local ac:4 = zext(b[0,8]);
+	local rc:4 = zext(b[96,8]);
+	local gc:4 = zext(b[64,8]);
+	local bc:4 = zext(b[32,8]);
+	local p32:4 = (ac << 24) | (rc << 16) | (gc << 8) | bc;
+	vmx_pkd3d_insert32(VD128, p32, VX128_3_UIMM_LO2:1, VX128_4_Z:1);
+}
+
+:vpkd3d128 VD128,VB128,VX128_4_IMM,VX128_4_Z is OP=6 & VX128_4_XO4_5=1 & VX128_4_XO8_10=6 & VD128 & VB128 & VX128_4_IMM & VX128_3_UIMM_TYPE=1 & VX128_3_UIMM_LO2 & VX128_4_Z {
+	local b:16 = VB128;
+	local hi:4 = zext(b[96,16]);
+	local lo:4 = zext(b[64,16]);
+	local p32:4 = (hi << 16) | lo;
+	vmx_pkd3d_insert32(VD128, p32, VX128_3_UIMM_LO2:1, VX128_4_Z:1);
+}
+
+:vpkd3d128 VD128,VB128,VX128_4_IMM,VX128_4_Z is OP=6 & VX128_4_XO4_5=1 & VX128_4_XO8_10=6 & VD128 & VB128 & VX128_4_IMM & VX128_3_UIMM_TYPE=2 & VX128_3_UIMM_LO2 & VX128_4_Z {
+	local b:16 = VB128;
+	local p32:4 = ((b[0,32] & 3:4) << 30) | ((b[32,32] & 0x3ff:4) << 20) | ((b[64,32] & 0x3ff:4) << 10) | (b[96,32] & 0x3ff:4);
+	vmx_pkd3d_insert32(VD128, p32, VX128_3_UIMM_LO2:1, VX128_4_Z:1);
+}
+
+:vpkd3d128 VD128,VB128,VX128_4_IMM,VX128_4_Z is OP=6 & VX128_4_XO4_5=1 & VX128_4_XO8_10=6 & VD128 & VB128 & VX128_4_IMM & VX128_3_UIMM_TYPE=3 & VX128_3_UIMM_LO2 & VX128_4_Z {
+	local b:16 = VB128;
+	local h0:2 = float2float(b[96,32]);
+	local h1:2 = float2float(b[64,32]);
+	local z0:4 = zext(h0);
+	local z1:4 = zext(h1);
+	local p32:4 = (z0 << 16) | z1;
+	vmx_pkd3d_insert32(VD128, p32, VX128_3_UIMM_LO2:1, VX128_4_Z:1);
+}
+
+:vpkd3d128 VD128,VB128,VX128_4_IMM,VX128_4_Z is OP=6 & VX128_4_XO4_5=1 & VX128_4_XO8_10=6 & VD128 & VB128 & VX128_4_IMM & VX128_3_UIMM_TYPE=4 & VX128_3_UIMM_LO2 & VX128_4_Z {
+	local b:16 = VB128;
+	local p64:8 = 0;
+	p64[48,16] = b[96,16];
+	p64[32,16] = b[64,16];
+	p64[16,16] = b[32,16];
+	p64[0,16]  = b[0,16];
+	vmx_pkd3d_insert64(VD128, p64, VX128_3_UIMM_LO2:1, VX128_4_Z:1);
+}
+
+:vpkd3d128 VD128,VB128,VX128_4_IMM,VX128_4_Z is OP=6 & VX128_4_XO4_5=1 & VX128_4_XO8_10=6 & VD128 & VB128 & VX128_4_IMM & VX128_3_UIMM_TYPE=5 & VX128_3_UIMM_LO2 & VX128_4_Z {
+	local b:16 = VB128;
+	local h0:2 = float2float(b[96,32]);
+	local h1:2 = float2float(b[64,32]);
+	local h2:2 = float2float(b[32,32]);
+	local h3:2 = float2float(b[0,32]);
+	local p64:8 = 0;
+	p64[48,16] = h0;
+	p64[32,16] = h1;
+	p64[16,16] = h2;
+	p64[0,16]  = h3;
+	vmx_pkd3d_insert64(VD128, p64, VX128_3_UIMM_LO2:1, VX128_4_Z:1);
+}
+
+:vpkd3d128 VD128,VB128,VX128_4_IMM,VX128_4_Z is OP=6 & VX128_4_XO4_5=1 & VX128_4_XO8_10=6 & VD128 & VB128 & VX128_4_IMM & VX128_3_UIMM_TYPE=6 & VX128_4_Z {
+	VD128 = VB128;
+}
+
+:vpkd3d128 VD128,VB128,VX128_4_IMM,VX128_4_Z is OP=6 & VX128_4_XO4_5=1 & VX128_4_XO8_10=6 & VD128 & VB128 & VX128_4_IMM & VX128_3_UIMM_TYPE=7 & VX128_4_Z {
+	VD128 = VB128;
 }
 
 :vrlimi128 VD128,VB128,VX128_4_IMM,"0"^VRL_MX^VRL_MY^VRL_MZ^VRL_MW is OP=6 & VX128_4_XO4_5=1 & VX128_4_XO8_10=7 & VD128 & VB128 & VX128_4_IMM & VX128_4_Z=0 & VRL_MX & VRL_MY & VRL_MZ & VRL_MW {
@@ -1578,6 +1658,20 @@ macro vmx_sat_u32_to_u16(dst, src) {
 	vmx_spltisw_4(VD128, VX128_3_SIMM:1);
 }
 
+:vupkd3d128 VD128,VB128,VX128_3_UIMM is OP=6 & VX128_3_XO=0x7f & VD128 & VB128 & VX128_3_UIMM & VX128_3_UIMM_TYPE=0 {
+	local b:16 = VB128;
+	local cr_ch:4 = zext(b[16,8]);
+	local cg_ch:4 = zext(b[8,8]);
+	local cb_ch:4 = zext(b[0,8]);
+	local ca_ch:4 = zext(b[24,8]);
+	local r:16 = 0;
+	r[96,32] = 0x3f800000:4 | cr_ch;
+	r[64,32] = 0x3f800000:4 | cg_ch;
+	r[32,32] = 0x3f800000:4 | cb_ch;
+	r[0,32]  = 0x3f800000:4 | ca_ch;
+	VD128 = r;
+}
+
 :vupkd3d128 VD128,VB128,VX128_3_UIMM is OP=6 & VX128_3_XO=0x7f & VD128 & VB128 & VX128_3_UIMM & VX128_3_UIMM_TYPE=1 {
 	local b:16 = VB128;
 	local hi:2 = b[16,16];
@@ -1592,26 +1686,69 @@ macro vmx_sat_u32_to_u16(dst, src) {
 	VD128 = r;
 }
 
+:vupkd3d128 VD128,VB128,VX128_3_UIMM is OP=6 & VX128_3_XO=0x7f & VD128 & VB128 & VX128_3_UIMM & VX128_3_UIMM_TYPE=2 {
+	local b:16 = VB128;
+	local w:4 = b[0,32];
+	local sx:4 = (w << 22) s>> 22;
+	local sy:4 = (w << 12) s>> 22;
+	local sz:4 = (w << 2) s>> 22;
+	local uw:4 = w >> 30;
+	local r:16 = 0;
+	r[96,32] = 0x40400000:4 + sx;
+	r[64,32] = 0x40400000:4 + sy;
+	r[32,32] = 0x40400000:4 + sz;
+	r[0,32]  = 0x3f800000:4 | uw;
+	VD128 = r;
+}
+
 :vupkd3d128 VD128,VB128,VX128_3_UIMM is OP=6 & VX128_3_XO=0x7f & VD128 & VB128 & VX128_3_UIMM & VX128_3_UIMM_TYPE=3 {
 	local b:16 = VB128;
+	local h0:2 = b[16,16];
+	local h1:2 = b[0,16];
 	local r:16 = 0;
-	r[96,32] = vmx_f16_to_f32(b[16,16]);
-	r[64,32] = vmx_f16_to_f32(b[0,16]);
+	r[96,32] = float2float(h0);
+	r[64,32] = float2float(h1);
 	r[32,32] = 0x00000000:4;
 	r[0,32]  = 0x3f800000:4;
 	VD128 = r;
 }
 
-:vupkd3d128 VD128,VB128,VX128_3_UIMM is OP=6 & VX128_3_XO=0x7f & VD128 & VB128 & VX128_3_UIMM & VX128_3_UIMM_TYPE=5 {
+:vupkd3d128 VD128,VB128,VX128_3_UIMM is OP=6 & VX128_3_XO=0x7f & VD128 & VB128 & VX128_3_UIMM & VX128_3_UIMM_TYPE=4 {
 	local b:16 = VB128;
+	local h0:2 = b[48,16];
+	local h1:2 = b[32,16];
+	local h2:2 = b[16,16];
+	local h3:2 = b[0,16];
+	local s0:4 = sext(h0);
+	local s1:4 = sext(h1);
+	local s2:4 = sext(h2);
+	local s3:4 = sext(h3);
 	local r:16 = 0;
-	r[96,32] = vmx_f16_to_f32(b[48,16]);
-	r[64,32] = vmx_f16_to_f32(b[32,16]);
-	r[32,32] = vmx_f16_to_f32(b[16,16]);
-	r[0,32]  = vmx_f16_to_f32(b[0,16]);
+	r[96,32] = 0x40400000:4 + s0;
+	r[64,32] = 0x40400000:4 + s1;
+	r[32,32] = 0x40400000:4 + s2;
+	r[0,32]  = 0x40400000:4 + s3;
 	VD128 = r;
 }
 
-:vupkd3d128 VD128,VB128,VX128_3_UIMM^VUPK_OTHER_TYPE is OP=6 & VX128_3_XO=0x7f & VD128 & VB128 & VX128_3_UIMM & VUPK_OTHER_TYPE {
-	VD128 = vmx_vupkd3d(VB128, VX128_3_UIMM:1);
+:vupkd3d128 VD128,VB128,VX128_3_UIMM is OP=6 & VX128_3_XO=0x7f & VD128 & VB128 & VX128_3_UIMM & VX128_3_UIMM_TYPE=5 {
+	local b:16 = VB128;
+	local h0:2 = b[48,16];
+	local h1:2 = b[32,16];
+	local h2:2 = b[16,16];
+	local h3:2 = b[0,16];
+	local r:16 = 0;
+	r[96,32] = float2float(h0);
+	r[64,32] = float2float(h1);
+	r[32,32] = float2float(h2);
+	r[0,32]  = float2float(h3);
+	VD128 = r;
+}
+
+:vupkd3d128 VD128,VB128,VX128_3_UIMM is OP=6 & VX128_3_XO=0x7f & VD128 & VB128 & VX128_3_UIMM & VX128_3_UIMM_TYPE=6 {
+	VD128 = VB128;
+}
+
+:vupkd3d128 VD128,VB128,VX128_3_UIMM is OP=6 & VX128_3_XO=0x7f & VD128 & VB128 & VX128_3_UIMM & VX128_3_UIMM_TYPE=7 {
+	VD128 = VB128;
 }
