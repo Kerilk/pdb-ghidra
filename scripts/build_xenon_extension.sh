@@ -157,11 +157,17 @@ if [[ -n "$ZIP_OUT" ]]; then
   mkdir -p "$(dirname "$ZIP_ABS")"
   rm -f "$ZIP_ABS"
   python3 - "$BUILD_TMP" "$ZIP_ABS" <<'PY'
-import os, sys, zipfile
+import os, sys, time, zipfile
 root_dir, out_zip = sys.argv[1], sys.argv[2]
 pkg_dir = os.path.join(root_dir, "GhidraXenon")
+now = time.localtime(time.time())[:6]
 with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-    for cur, _, files in os.walk(pkg_dir):
+    for cur, dirs, files in os.walk(pkg_dir):
+        dirs.sort()
+        rel_dir = os.path.relpath(cur, root_dir).replace("\\", "/").rstrip("/") + "/"
+        zi = zipfile.ZipInfo(rel_dir, now)
+        zi.external_attr = (0o40755 << 16) | 0x10
+        zf.writestr(zi, b"")
         for fn in sorted(files):
             full = os.path.join(cur, fn)
             rel = os.path.relpath(full, root_dir).replace("\\", "/")
