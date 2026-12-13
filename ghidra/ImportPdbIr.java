@@ -75,9 +75,9 @@ public class ImportPdbIr extends GhidraScript {
         long tEnd = System.nanoTime();
 
         println(String.format(Locale.ROOT,
-                "ImportPdbIr finished in %.2fs (JSON %.2fs): enums=%d structs=%d unions=%d (anonSynth=%d padded=%d aligned=%d packed=%d) vftables=%d typedefs=%d typeSources=%d groupByFile=%s | "
+                "ImportPdbIr finished in %.2fs (JSON %.2fs): enums=%d structs=%d unions=%d (anonSynth=%d padded=%d aligned=%d packed=%d) vftables=%d typedefs=%d constants=%d typeSources=%d groupByFile=%s | "
                         + "fields(placed=%d flattened=%d skipped=%d) bitfields(placed=%d failed=%d) | "
-                        + "funcs(created=%d updated=%d typed=%d thiscall=%d thisElim=%d deadParams=%d customStorage=%d varargs=%d skipped=%d) thunks=%d | "
+                        + "funcs(created=%d updated=%d typed=%d thiscall=%d thisElim=%d deadParams=%d customStorage=%d noRet=%d frameFlags=%d varargs=%d skipped=%d) locals(added=%d skipped=%d) labels=%d thunks=%d | "
                         + "globals(labeled=%d typed=%d skipped=%d) publics=%d (demangled=%d strTyped=%d) vftablesTyped=%d saveRestSplit=%d | "
                         + "files=%d lines(added=%d skipped=%d)",
                 (tEnd - t0) / 1e9,
@@ -91,6 +91,7 @@ public class ImportPdbIr extends GhidraScript {
                 typeImporter.structsPacked,
                 typeImporter.vftablesCreated,
                 typeImporter.typedefsCreated,
+                typeImporter.constantsImported,
                 typeImporter.typesWithSource,
                 typeImporter.isGroupByFile(),
                 typeImporter.fieldsPlaced,
@@ -105,8 +106,13 @@ public class ImportPdbIr extends GhidraScript {
                 symbolImporter.functionsThisEliminated,
                 symbolImporter.functionsDeadParamsDropped,
                 symbolImporter.functionsCustomStorage,
+                symbolImporter.functionsNoReturn,
+                symbolImporter.functionsFrameAnnotated,
                 symbolImporter.functionsVarArgs,
                 symbolImporter.functionsSkipped,
+                symbolImporter.localsImported,
+                symbolImporter.localsSkipped,
+                symbolImporter.labelsImported,
                 symbolImporter.thunksImported,
                 symbolImporter.globalsLabeled,
                 symbolImporter.globalsTyped,

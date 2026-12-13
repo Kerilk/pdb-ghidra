@@ -10,6 +10,12 @@ module PdbGhidra
     COMPOSITE_KINDS = %i[structure class union interface].freeze
     ANONYMOUS_PREFIXES = %w[<unnamed <anonymous __unnamed].freeze
     HEADER_EXT_RE = /\.(?:h|hpp|hxx|hh|inl|inc)\z/i
+    INTEGER_CONSTANT_KINDS = %i[
+      int8 uint8 signed_char narrow_char unsigned_char bool8 char8
+      short ushort int16_short uint16_short wide_char char16 bool16
+      long ulong int32 uint32 hresult char32 bool32
+      quad uquad int64 uint64 bool64
+    ].freeze
 
     PPC_REGISTERS = begin
       regs = {}
@@ -95,13 +101,14 @@ module PdbGhidra
         exported_types << entry
       end
 
-      typedefs = collect_typedefs(canon, seen_type_ids)
-      functions, thunks, mod_globals, c13_type_sources = collect_modules(
+      functions, thunks, mod_globals, mod_udts, mod_constants, top_labels, c13_type_sources = collect_modules(
         machine, canon, canonical_map, collect_type_sources: !has_ipi_type_sources
       )
+      typedefs = collect_typedefs(canon, seen_type_ids, mod_udts)
       type_sources = has_ipi_type_sources ? ipi_type_sources : c13_type_sources
       type_source_count = attach_type_sources(exported_types, type_sources)
       globals = collect_globals(mod_globals, canon)
+      constants = collect_constants(mod_constants, canon)
 
       covered_rvas = Set.new
       functions.each { |f| covered_rvas << f[:rva] }
@@ -130,10 +137,12 @@ module PdbGhidra
         },
         types:          exported_types,
         typedefs:       typedefs,
+        constants:      constants,
         functions:      functions,
         thunks:         thunks,
         globals:        globals,
         publics:        publics,
+        labels:         top_labels,
         source_files:   source_files,
         line_entries:   line_entries
       }
@@ -143,10 +152,12 @@ module PdbGhidra
         type_sources: type_source_count,
         vftables:     vftable_count,
         typedefs:     typedefs.size,
+        constants:    constants.size,
         functions:    functions.size,
         thunks:       thunks.size,
         globals:      globals.size,
         publics:      publics.size,
+        labels:       top_labels.size,
         source_files: source_files.size,
         line_entries: line_entries.size
       }
@@ -578,30 +589,28 @@ module PdbGhidra
       end
     end
 
-    def collect_typedefs(canon, seen_type_ids)
+    def collect_typedefs(canon, seen_type_ids, mod_udts = [])
       sym_stream = @pdb.symbol_records
-      return [] unless sym_stream
+      return [] if sym_stream.nil? && mod_udts.empty?
 
       seen = Set.new
       result = []
-      sym_stream.records.each do |sym|
-        next unless sym.kind == :s_udt
-
+      ingest = lambda do |sym|
         p = sym.payload
-        next unless p
+        return unless p
 
         name = p.name.to_s
-        next if name.empty?
+        return if name.empty?
 
         tid = canon.call(p.type_index)
-        next unless tid
+        return unless tid
 
         # Skip redundant typedefs identical to the target record's own name (classic C++ PDB S_UDT)
         trec = tid >= PDB::TpiStream::TYPE_INDEX_BEGIN_MIN ? @pdb.tpi_stream[tid] : nil
-        next if trec && trec.payload.respond_to?(:name) && trec.payload.name.to_s == name
+        return if trec && trec.payload.respond_to?(:name) && trec.payload.name.to_s == name
 
         key = [name, tid]
-        next if seen.include?(key)
+        return if seen.include?(key)
 
         seen << key
         ns, short = self.class.split_cpp_name(name)
@@ -612,6 +621,67 @@ module PdbGhidra
           target_id:  tid
         }
       end
+
+      sym_stream&.records&.each { |sym| ingest.call(sym) if sym.kind == :s_udt }
+      mod_udts.each { |sym| ingest.call(sym) }
+      result
+    end
+
+    def integer_constant_type?(ti)
+      tpi = @pdb.tpi_stream
+      seen = Set.new
+      cur = ti
+      while cur && cur >= PDB::TpiStream::TYPE_INDEX_BEGIN_MIN && !seen.include?(cur)
+        seen << cur
+        rec = tpi ? tpi[cur] : nil
+        return false unless rec && rec.kind == :modifier && rec.payload
+
+        cur = rec.payload.modified_type
+      end
+      return false unless cur && cur < PDB::TpiStream::TYPE_INDEX_BEGIN_MIN
+
+      st = PDB::CodeView::SimpleType.new(cur)
+      st.mode == :direct && INTEGER_CONSTANT_KINDS.include?(st.kind)
+    end
+
+    def collect_constants(mod_constants, canon)
+      sym_stream = @pdb.symbol_records
+      tpi = @pdb.tpi_stream
+      enum_tis = Set.new
+      tpi&.records&.each { |rec| enum_tis << rec.type_index if rec.kind == :enum }
+
+      seen = Set.new
+      result = []
+      ingest = lambda do |sym|
+        p = sym.payload
+        return unless p
+
+        name = p.name.to_s
+        return if name.empty?
+
+        ti = p.type_index
+        return if enum_tis.include?(ti) || !integer_constant_type?(ti)
+
+        raw_val = p.value
+        val = raw_val.respond_to?(:value) ? raw_val.value : raw_val
+        return unless val.is_a?(Integer)
+
+        key = [name, val]
+        return if seen.include?(key)
+
+        seen << key
+        ns, short = self.class.split_cpp_name(name)
+        result << {
+          name:       name,
+          short_name: short,
+          namespace:  ns,
+          value:      val,
+          type_id:    canon.call(ti)
+        }
+      end
+
+      sym_stream&.records&.each { |sym| ingest.call(sym) if sym.kind == :s_constant }
+      mod_constants.each { |sym| ingest.call(sym) }
       result
     end
 
@@ -752,6 +822,9 @@ module PdbGhidra
       functions = {}
       thunks = {}
       mod_globals = []
+      mod_udts = []
+      mod_constants = []
+      top_labels_raw = []
       class_file_counts = collect_type_sources ? Hash.new { |h, k| h[k] = Hash.new(0) } : nil
       names = collect_type_sources ? @pdb.names : nil
 
@@ -761,8 +834,10 @@ module PdbGhidra
         frag_files = collect_type_sources ? build_module_frag_files(mod, names) : nil
         cur_proc = nil
         cur_frame_size = nil
+        cur_frame_flags = nil
         depth = 0
         proc_vars = []
+        proc_labels = []
 
         mod.symbols.each do |sym|
           case sym.kind
@@ -770,14 +845,17 @@ module PdbGhidra
             if cur_proc.nil?
               cur_proc = sym
               cur_frame_size = nil
+              cur_frame_flags = nil
               depth = 1
               proc_vars = []
+              proc_labels = []
             else
               depth += 1
             end
           when :s_frameproc
             if cur_proc && depth == 1 && sym.payload
               cur_frame_size = sym.payload.frame_size
+              cur_frame_flags = extract_frame_flags(sym.payload)
             end
           when :s_thunk32
             if cur_proc
@@ -793,11 +871,13 @@ module PdbGhidra
             if cur_proc
               depth -= 1
               if depth <= 0
-                emit_proc(cur_proc, proc_vars, cur_frame_size, machine, canon, functions)
+                emit_proc(cur_proc, proc_vars, cur_frame_size, cur_frame_flags, proc_labels, machine, canon, functions)
                 record_proc_class_file(cur_proc, canonical_map, frag_files, class_file_counts) if collect_type_sources
                 cur_proc = nil
                 cur_frame_size = nil
+                cur_frame_flags = nil
                 proc_vars = []
+                proc_labels = []
                 depth = 0
               end
             elsif depth.positive?
@@ -834,20 +914,46 @@ module PdbGhidra
                 offset:  p.offset
               }
             end
+          when :s_label32
+            p = sym.payload
+            if p
+              lname = p.name.to_s
+              if !lname.empty? && !lname.start_with?("$")
+                rva = @resolver.segment_offset_to_rva(p.segment, p.offset)
+                if rva && rva.positive?
+                  target = cur_proc ? proc_labels : top_labels_raw
+                  target << { rva: rva, name: lname }
+                end
+              end
+            end
           when :s_gdata32, :s_ldata32
             mod_globals << sym
+          when :s_udt
+            mod_udts << sym
+          when :s_constant
+            mod_constants << sym
           end
         end
 
         if cur_proc
-          emit_proc(cur_proc, proc_vars, cur_frame_size, machine, canon, functions)
+          emit_proc(cur_proc, proc_vars, cur_frame_size, cur_frame_flags, proc_labels, machine, canon, functions)
           record_proc_class_file(cur_proc, canonical_map, frag_files, class_file_counts) if collect_type_sources
         end
       end
 
       thunks.reject! { |rva, _| functions.key?(rva) }
+      seen_top = Set.new
+      top_labels = []
+      top_labels_raw.each do |l|
+        key = [l[:rva], l[:name]]
+        next if seen_top.include?(key)
+
+        seen_top << key
+        top_labels << l
+      end
+      top_labels.sort_by! { |l| [l[:rva], l[:name]] }
       c13_sources = collect_type_sources ? finalize_c13_type_sources(class_file_counts) : {}
-      [functions.values.sort_by { |f| f[:rva] }, thunks.values.sort_by { |t| t[:rva] }, mod_globals, c13_sources]
+      [functions.values.sort_by { |f| f[:rva] }, thunks.values.sort_by { |t| t[:rva] }, mod_globals, mod_udts, mod_constants, top_labels, c13_sources]
     end
 
     def build_module_frag_files(mod, names)
@@ -987,7 +1093,19 @@ module PdbGhidra
       }
     end
 
-    def emit_proc(sym, vars, frame_size, machine, canon, functions)
+    def extract_frame_flags(fp)
+      fl = fp.respond_to?(:flags) ? fp.flags : nil
+      return nil unless fl
+
+      out = []
+      out << "naked" if fl.respond_to?(:naked) && fl.naked
+      out << "has_seh" if fl.respond_to?(:has_seh) && fl.has_seh
+      out << "has_alloca" if fl.respond_to?(:has_alloca) && fl.has_alloca
+      out << "gs_check" if fl.respond_to?(:gs_check) && fl.gs_check
+      out.empty? ? nil : out
+    end
+
+    def emit_proc(sym, vars, frame_size, frame_flags, proc_labels, machine, canon, functions)
       p = sym.payload
       return unless p
 
@@ -1010,10 +1128,29 @@ module PdbGhidra
         type_id:    sig_tid
       }
       entry[:frame_size] = frame_size if frame_size
+      entry[:frame_flags] = frame_flags if frame_flags && !frame_flags.empty?
+      entry[:no_return] = true if p.respond_to?(:flags) && p.flags&.respond_to?(:never_return) && p.flags.never_return
       entry[:this_eliminated] = true if this_eliminated
       entry[:this_register] = this_register if this_register
       entry[:params] = params unless params.empty?
       entry[:locals] = locals unless locals.empty?
+
+      unless proc_labels.empty?
+        seen_lbl = Set.new
+        labels = []
+        proc_labels.each do |l|
+          next if l[:rva] == rva
+          key = [l[:rva], l[:name]]
+          next if seen_lbl.include?(key)
+
+          seen_lbl << key
+          labels << l
+        end
+        unless labels.empty?
+          labels.sort_by! { |l| [l[:rva], l[:name]] }
+          entry[:labels] = labels
+        end
+      end
 
       prev = functions[rva]
       if prev.nil? || (entry[:scope] == "global" && prev[:scope] != "global")

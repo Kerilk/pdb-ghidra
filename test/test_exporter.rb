@@ -733,4 +733,132 @@ class TestExporter < Minitest::Test
     fn4 = by_name["VecAdd"]
     assert_equal %w[v1 v2], fn4[:params].map { |p| p[:register] }
   end
+
+  def test_exports_noreturn_frame_flags_labels_mod_udts_and_constants
+    enum_ti  = 0x1080
+    fl_enum  = 0x1081
+    mod_ti   = 0x1082
+    fn_ti    = 0x1083
+    args_ti  = 0x1084
+    const_ti = 0x1085
+
+    e_val = PDB::CodeView::FieldList::Enumerator.new
+    e_val.name = "ONE"
+    e_val.value = FakeNumeric.new(1)
+
+    tpi_map = {
+      enum_ti  => FakeTypeRec.new(enum_ti, :enum, FakeEnumPayload.new(1, FakeTypeProps.new(false, false), 0x74, fl_enum, "Mode", nil)),
+      const_ti => FakeTypeRec.new(const_ti, :modifier, FakeModifier.new(0x74, true, false)),
+      args_ti  => FakeTypeRec.new(args_ti, :arglist, FakeArgList.new([])),
+      fn_ti    => FakeTypeRec.new(fn_ti, :procedure, FakeProcPayload.new(0x03, :near_c, args_ti)),
+      mod_ti   => FakeTypeRec.new(mod_ti, :modifier, FakeModifier.new(0x75, true, false))
+    }
+    field_lists = { fl_enum => [e_val] }
+    tpi = Object.new
+    tpi.define_singleton_method(:records) { tpi_map.values }
+    tpi.define_singleton_method(:[]) { |id| tpi_map[id] }
+
+    proc_flags = PDB::CodeView::SymbolPayloads::Proc32::Flags.new
+    proc_flags.never_return = true
+    pr = PDB::CodeView::SymbolPayloads::Proc32.new
+    pr.name = "FatalLoop"
+    pr.segment = 1
+    pr.offset = 0x100
+    pr.code_size = 0x20
+    pr.type_index = fn_ti
+    pr.flags = proc_flags
+
+    fp = PDB::CodeView::SymbolPayloads::FrameProc.new
+    fp.frame_size = 32
+    fp_flags = PDB::CodeView::SymbolPayloads::FrameProc::Flags.new
+    fp_flags.naked = true
+    fp_flags.has_seh = true
+    fp.flags = fp_flags
+
+    lbl_entry = PDB::CodeView::SymbolPayloads::Label32.new
+    lbl_entry.name = "EntryDup"
+    lbl_entry.segment = 1
+    lbl_entry.offset = 0x100
+
+    lbl_dollar = PDB::CodeView::SymbolPayloads::Label32.new
+    lbl_dollar.name = "$M123"
+    lbl_dollar.segment = 1
+    lbl_dollar.offset = 0x108
+
+    lbl_exit = PDB::CodeView::SymbolPayloads::Label32.new
+    lbl_exit.name = "Exit"
+    lbl_exit.segment = 1
+    lbl_exit.offset = 0x110
+
+    lbl_top = PDB::CodeView::SymbolPayloads::Label32.new
+    lbl_top.name = "TopTrap"
+    lbl_top.segment = 1
+    lbl_top.offset = 0x200
+
+    udt_global = PDB::CodeView::SymbolPayloads::UDT.new
+    udt_global.name = "SharedAlias"
+    udt_global.type_index = mod_ti
+
+    udt_mod_dup = PDB::CodeView::SymbolPayloads::UDT.new
+    udt_mod_dup.name = "SharedAlias"
+    udt_mod_dup.type_index = mod_ti
+
+    udt_mod_only = PDB::CodeView::SymbolPayloads::UDT.new
+    udt_mod_only.name = "ModuleOnlyAlias"
+    udt_mod_only.type_index = enum_ti
+
+    c_enum = PDB::CodeView::SymbolPayloads::Constant.new
+    c_enum.name = "ONE"
+    c_enum.type_index = enum_ti
+    c_enum.value = FakeNumeric.new(1)
+
+    c_int = PDB::CodeView::SymbolPayloads::Constant.new
+    c_int.name = "NS::MAX_ITEMS"
+    c_int.type_index = const_ti
+    c_int.value = FakeNumeric.new(64)
+
+    mod = Object.new
+    mod.define_singleton_method(:symbols) do
+      [
+        FakeSymRec.new(:s_gproc32, pr),
+        FakeSymRec.new(:s_frameproc, fp),
+        FakeSymRec.new(:s_label32, lbl_entry),
+        FakeSymRec.new(:s_label32, lbl_dollar),
+        FakeSymRec.new(:s_label32, lbl_exit),
+        FakeSymRec.new(:s_end, nil),
+        FakeSymRec.new(:s_label32, lbl_top),
+        FakeSymRec.new(:s_udt, udt_mod_dup),
+        FakeSymRec.new(:s_udt, udt_mod_only)
+      ]
+    end
+    mod.define_singleton_method(:file_checksums) { nil }
+    mod.define_singleton_method(:line_fragments) { [] }
+
+    fake_pdb = Object.new
+    fake_pdb.define_singleton_method(:resolver) { FakeResolver.new(tpi_map, field_lists) }
+    fake_pdb.define_singleton_method(:tpi_stream) { tpi }
+    fake_pdb.define_singleton_method(:dbi_stream) { FakeDbiStream.new(FakeDbiHeader.new(:powerpc_x360)) }
+    fake_pdb.define_singleton_method(:info_stream) { FakeInfoStream.new(FakeInfoHeader.new(FakeGuid.new("0000"), 1)) }
+    fake_pdb.define_singleton_method(:symbol_records) do
+      FakeSymStream.new(
+        [FakeSymRec.new(:s_udt, udt_global), FakeSymRec.new(:s_constant, c_enum), FakeSymRec.new(:s_constant, c_int)],
+        []
+      )
+    end
+    fake_pdb.define_singleton_method(:load_all_modules!) { { 0 => mod } }
+    fake_pdb.define_singleton_method(:names) { nil }
+    fake_pdb.define_singleton_method(:omap_from_src) { nil }
+
+    ir, = PdbGhidra::Exporter.new(fake_pdb, include_lines: false).build_ir
+    fn = ir[:functions].first
+    assert_equal true, fn[:no_return]
+    assert_equal %w[naked has_seh], fn[:frame_flags]
+    assert_equal [{ rva: 0x10110, name: "Exit" }], fn[:labels]
+    assert_equal [{ rva: 0x10200, name: "TopTrap" }], ir[:labels]
+    assert_equal %w[SharedAlias ModuleOnlyAlias], ir[:typedefs].map { |t| t[:name] }
+    assert_equal 1, ir[:constants].size
+    assert_equal "MAX_ITEMS", ir[:constants].first[:short_name]
+    assert_equal ["NS"], ir[:constants].first[:namespace]
+    assert_equal 64, ir[:constants].first[:value]
+  end
 end

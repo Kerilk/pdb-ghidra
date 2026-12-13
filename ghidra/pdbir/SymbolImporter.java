@@ -17,12 +17,15 @@ import ghidra.program.model.data.FunctionDefinition;
 import ghidra.program.model.data.ParameterDefinition;
 import ghidra.program.model.data.Pointer;
 import ghidra.program.model.data.PointerDataType;
+import ghidra.program.model.data.VoidDataType;
 import ghidra.program.model.lang.Register;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Function.FunctionUpdateType;
 import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.listing.GhidraClass;
+import ghidra.program.model.listing.LocalVariableImpl;
+import ghidra.program.model.listing.Parameter;
 import ghidra.program.model.listing.ParameterImpl;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.listing.ReturnParameterImpl;
@@ -68,6 +71,11 @@ public final class SymbolImporter {
     public int functionsThisEliminated;
     public int functionsDeadParamsDropped;
     public int functionsCustomStorage;
+    public int functionsNoReturn;
+    public int functionsFrameAnnotated;
+    public int localsImported;
+    public int localsSkipped;
+    public int labelsImported;
     public int thunksImported;
     public int thunksSkipped;
     public int globalsLabeled;
@@ -103,6 +111,9 @@ public final class SymbolImporter {
 
         monitor.setMessage("PDB IR: Importing thunks...");
         importThunks(monitor);
+
+        monitor.setMessage("PDB IR: Importing top-level code labels...");
+        importTopLevelLabels(monitor);
 
         monitor.setMessage("PDB IR: Importing global data symbols...");
         importGlobals(monitor);
@@ -224,6 +235,21 @@ public final class SymbolImporter {
 
             if (fn != null && !fn.isThunk() && f.type_id != null) {
                 applyFunctionSignature(fn, f);
+            }
+            if (fn != null && !fn.isThunk()) {
+                if (f.no_return) {
+                    fn.setNoReturn(true);
+                    functionsNoReturn++;
+                }
+                if (f.frame_flags != null && !f.frame_flags.isEmpty()) {
+                    annotateFrameFlags(fn, f.frame_flags);
+                }
+                if (f.locals != null && !f.locals.isEmpty()) {
+                    importFunctionLocals(fn, f);
+                }
+            }
+            if (fn != null && f.labels != null && !f.labels.isEmpty()) {
+                importFunctionLabels(fn, f.labels);
             }
         }
     }
@@ -414,6 +440,169 @@ public final class SymbolImporter {
             }
         }
         return null;
+    }
+
+    private void importFunctionLocals(Function fn, IrModel.FunctionEntry f) {
+        if (f.frame_flags != null && f.frame_flags.contains("naked")) {
+            return;
+        }
+        boolean isPpc = ir.metadata != null && ir.metadata.machine != null
+                && ir.metadata.machine.toLowerCase(java.util.Locale.ROOT).startsWith("powerpc");
+
+        record LocalCandidate(String name, DataType dt, int stackOffset, int length) {}
+        List<LocalCandidate> candidates = new ArrayList<>();
+        for (IrModel.VarEntry v : f.locals) {
+            if (v == null || v.dead || v.offset == null) {
+                continue;
+            }
+            int stackOff;
+            if (isPpc) {
+                if (!"stack".equals(v.storage) || !"r1".equals(v.register)
+                        || f.frame_size == null || v.offset >= f.frame_size) {
+                    continue;
+                }
+                stackOff = v.offset - f.frame_size;
+            } else {
+                boolean isBpRel = "bprel".equals(v.storage)
+                        || ("stack".equals(v.storage) && ("ebp".equals(v.register) || "rbp".equals(v.register)));
+                if (!isBpRel) {
+                    continue;
+                }
+                stackOff = v.offset;
+            }
+            if (stackOff >= 0) {
+                continue;
+            }
+            DataType dt = v.type_id != null ? types.resolve(v.type_id) : null;
+            if (dt == null || dt == DataType.DEFAULT || dt == VoidDataType.dataType || dt.getLength() <= 0) {
+                continue;
+            }
+            String rawName = (v.name != null && !v.name.isEmpty())
+                    ? v.name
+                    : ("local_" + Integer.toHexString(-stackOff));
+            candidates.add(new LocalCandidate(sanitizeSymbolName(rawName, "local_var"), dt, stackOff, dt.getLength()));
+        }
+        if (candidates.isEmpty()) {
+            return;
+        }
+
+        // Prefer lower offsets first and larger composite types when lexical blocks reuse the exact same slot.
+        candidates.sort(Comparator.comparingInt(LocalCandidate::stackOffset)
+                .thenComparingInt(c -> -c.length()));
+
+        Set<String> usedNames = new HashSet<>();
+        usedNames.add("this");
+        List<int[]> occupied = new ArrayList<>();
+        for (Parameter p : fn.getParameters()) {
+            usedNames.add(p.getName());
+            if (p.isStackVariable()) {
+                int s = p.getStackOffset();
+                occupied.add(new int[]{s, s + Math.max(1, p.getLength())});
+            }
+        }
+        for (Variable existing : fn.getLocalVariables()) {
+            usedNames.add(existing.getName());
+            if (existing.isStackVariable()) {
+                int s = existing.getStackOffset();
+                occupied.add(new int[]{s, s + Math.max(1, existing.getLength())});
+            }
+        }
+
+        for (LocalCandidate c : candidates) {
+            int cStart = c.stackOffset();
+            int cEnd = cStart + c.length();
+            boolean overlaps = false;
+            for (int[] sp : occupied) {
+                if (cStart < sp[1] && sp[0] < cEnd) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (overlaps) {
+                localsSkipped++;
+                continue;
+            }
+            String uniqueName = c.name();
+            int suffix = 1;
+            while (!usedNames.add(uniqueName)) {
+                uniqueName = c.name() + "_" + suffix++;
+            }
+            try {
+                LocalVariableImpl lv = new LocalVariableImpl(uniqueName, c.dt(), cStart, program, SourceType.IMPORTED);
+                fn.addLocalVariable(lv, SourceType.IMPORTED);
+                occupied.add(new int[]{cStart, cEnd});
+                localsImported++;
+            } catch (Exception ex) {
+                localsSkipped++;
+            }
+        }
+    }
+
+    private void annotateFrameFlags(Function fn, List<String> frameFlags) {
+        String note = "PDB frame flags: " + String.join(", ", frameFlags);
+        String existing = fn.getComment();
+        if (existing != null && existing.contains(note)) {
+            return;
+        }
+        String updated = (existing == null || existing.isBlank()) ? note : (existing + "\n" + note);
+        fn.setComment(updated);
+        functionsFrameAnnotated++;
+    }
+
+    private void importFunctionLabels(Function fn, List<IrModel.LabelEntry> labels) {
+        for (IrModel.LabelEntry lbl : labels) {
+            if (lbl == null || lbl.rva <= 0 || lbl.name == null || lbl.name.isEmpty()) {
+                continue;
+            }
+            Address laddr = imageBase.add(lbl.rva);
+            if (laddr.equals(fn.getEntryPoint())) {
+                continue;
+            }
+            MemoryBlock blk = memory.getBlock(laddr);
+            if (blk == null || !blk.isExecute()) {
+                continue;
+            }
+            String clean = sanitizeSymbolName(lbl.name, "lbl_" + Long.toHexString(lbl.rva));
+            if (symTab.getSymbol(clean, laddr, fn) != null) {
+                continue;
+            }
+            try {
+                symTab.createLabel(laddr, clean, fn, SourceType.IMPORTED);
+                labelsImported++;
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void importTopLevelLabels(TaskMonitor monitor) throws Exception {
+        if (ir.labels == null || ir.labels.isEmpty()) {
+            return;
+        }
+        Namespace globalNs = program.getGlobalNamespace();
+        for (IrModel.LabelEntry lbl : ir.labels) {
+            monitor.checkCancelled();
+            if (lbl == null || lbl.rva <= 0 || lbl.name == null || lbl.name.isEmpty()) {
+                continue;
+            }
+            Address laddr = imageBase.add(lbl.rva);
+            MemoryBlock blk = memory.getBlock(laddr);
+            if (blk == null || !blk.isExecute()) {
+                continue;
+            }
+            String clean = sanitizeSymbolName(lbl.name, "lbl_" + Long.toHexString(lbl.rva));
+            if (symTab.getSymbol(clean, laddr, globalNs) != null) {
+                continue;
+            }
+            try {
+                Symbol existingPrimary = symTab.getPrimarySymbol(laddr);
+                Symbol created = symTab.createLabel(laddr, clean, globalNs, SourceType.IMPORTED);
+                if (existingPrimary == null || existingPrimary.getSource() == SourceType.DEFAULT) {
+                    created.setPrimary();
+                }
+                labelsImported++;
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private void importGlobals(TaskMonitor monitor) throws Exception {

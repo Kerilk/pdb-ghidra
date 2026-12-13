@@ -45,3 +45,8 @@ exporter/bin/pdb-export-ghidra path/to/game.pdb -o game.pdb-ir.json
 scripts/build_ghidra_project.sh path/to/default.xex path/to/game.pdb ./projects my_proj --xenon
 ```
 Optional flags: `--xenon`, `--analyze`, `--no-lines`, `--no-flatten`, `--group-by-file`, `--no-group-by-file`, `--ir-out PATH`.
+
+## Notes / Future Work
+
+- **Compiland provenance (`S_OBJNAME` / `S_COMPILE2`)**: Not yet surfaced in Ghidra (e.g., grouping or tagging functions by `.obj` / `.lib` origin such as game code vs. CRT/SDK libraries); tracked for a future design decision.
+- **Modern-PDB-only symbol records**: `S_LOCAL` + `S_DEFRANGE_*` variable location ranges, `S_INLINESITE` / `S_INLINESITE2` inline call sites, and `S_GTHREAD32` / `S_LTHREAD32` TLS globals are not yet imported.

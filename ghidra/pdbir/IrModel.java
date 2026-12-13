@@ -13,10 +13,12 @@ public final class IrModel {
         public Metadata metadata;
         public List<TypeDef> types;
         public List<TypedefEntry> typedefs;
+        public List<ConstantEntry> constants;
         public List<FunctionEntry> functions;
         public List<ThunkEntry> thunks;
         public List<GlobalEntry> globals;
         public List<PublicEntry> publics;
+        public List<LabelEntry> labels;
         public List<SourceFileEntry> source_files;
         public List<long[]> line_entries;
     }
@@ -117,10 +119,26 @@ public final class IrModel {
         public String scope;
         public Integer type_id;
         public Integer frame_size;
+        public List<String> frame_flags;
+        public boolean no_return;
         public boolean this_eliminated;
         public String this_register;
         public List<VarEntry> params;
         public List<VarEntry> locals;
+        public List<LabelEntry> labels;
+    }
+
+    public static final class LabelEntry {
+        public long rva;
+        public String name;
+    }
+
+    public static final class ConstantEntry {
+        public String name;
+        public String short_name;
+        public List<String> namespace;
+        public long value;
+        public Integer type_id;
     }
 
     public static final class ThunkEntry {
