@@ -45,6 +45,7 @@ public final class TypeImporter {
     public int unionsPadded;
     public int vftablesCreated;
     public int typedefsCreated;
+    public int constantsImported;
     public int typesWithSource;
     public int compositesAligned;
     public int structsPacked;
@@ -97,6 +98,9 @@ public final class TypeImporter {
 
         monitor.setMessage("PDB IR: Pass 3 - creating typedefs...");
         pass3Typedefs(monitor);
+
+        monitor.setMessage("PDB IR: Pass 3.5 - importing integer constants...");
+        importConstants(monitor);
     }
 
     public DataType resolve(Integer typeId) {
@@ -352,32 +356,21 @@ public final class TypeImporter {
             return;
         }
         if (td.fields != null && !td.fields.isEmpty()) {
+            List<ResolvedMember> bfMembers = new ArrayList<>();
+            Set<String> usedNames = new HashSet<>();
             for (IrModel.FieldEntry f : td.fields) {
                 String fname = sanitizeFieldName(f.name, "field_0x" + Integer.toHexString(f.offset));
+                if (!usedNames.add(fname)) {
+                    fname = fname + "_0x" + Integer.toHexString(f.offset);
+                    usedNames.add(fname);
+                }
                 if (f.bitfield != null) {
                     DataType baseDt = sanitizeBitfieldBase(resolve(f.bitfield.base_type_id));
                     int bw = baseDt.getLength();
-                    if (bw > 0 && f.bitfield.bit_offset == 0) {
-                        try {
-                            union.addBitField(baseDt, f.bitfield.bit_size, fname, null);
-                            bitfieldsPlaced++;
-                        } catch (Exception ex) {
-                            bitfieldsFailed++;
-                        }
-                    } else if (bw > 0 && f.bitfield.bit_offset > 0 && f.bitfield.bit_offset + f.bitfield.bit_size <= bw * 8) {
-                        try {
-                            StructureDataType bfWrap = new StructureDataType(
-                                    union.getCategoryPath(),
-                                    union.getName() + "__bf_" + fname,
-                                    bw, dtm);
-                            bfWrap.setPackingEnabled(false);
-                            bfWrap.insertBitFieldAt(0, bw, f.bitfield.bit_offset, baseDt, f.bitfield.bit_size, fname, null);
-                            DataType addedWrap = dtm.addDataType(bfWrap, DataTypeConflictHandler.REPLACE_HANDLER);
-                            union.add(addedWrap, bw, fname, null);
-                            bitfieldsPlaced++;
-                        } catch (Exception ex) {
-                            bitfieldsFailed++;
-                        }
+                    if (bw > 0 && f.offset >= 0 && f.bitfield.bit_size > 0
+                            && f.bitfield.bit_offset >= 0 && f.bitfield.bit_offset + f.bitfield.bit_size <= bw * 8) {
+                        bfMembers.add(new ResolvedMember(
+                                f.offset, bw, fname, null, baseDt, true, f.bitfield.bit_offset, f.bitfield.bit_size));
                     } else {
                         bitfieldsFailed++;
                     }
@@ -394,6 +387,54 @@ public final class TypeImporter {
                     fieldsPlaced++;
                 } catch (Exception ex) {
                     fieldsSkipped++;
+                }
+            }
+
+            if (!bfMembers.isEmpty()) {
+                List<List<ResolvedMember>> bfBranches = new ArrayList<>();
+                for (ResolvedMember m : bfMembers) {
+                    boolean placed = false;
+                    for (List<ResolvedMember> branch : bfBranches) {
+                        if (!conflictsWithBranch(m, branch)) {
+                            branch.add(m);
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if (!placed) {
+                        List<ResolvedMember> nb = new ArrayList<>();
+                        nb.add(m);
+                        bfBranches.add(nb);
+                    }
+                }
+                int bIdx = 0;
+                for (List<ResolvedMember> branch : bfBranches) {
+                    int wrapSize = 0;
+                    for (ResolvedMember m : branch) {
+                        wrapSize = Math.max(wrapSize, m.endOffset);
+                    }
+                    if (wrapSize <= 0) {
+                        bIdx++;
+                        continue;
+                    }
+                    String wrapName = sanitizeComponentName(union.getName() + "__bf" + (bIdx == 0 ? "" : "_" + bIdx));
+                    StructureDataType bfWrap = new StructureDataType(union.getCategoryPath(), wrapName, wrapSize, dtm);
+                    bfWrap.setPackingEnabled(false);
+                    for (ResolvedMember m : branch) {
+                        placeMemberDirectly(bfWrap, m, 0);
+                    }
+                    DataType addedWrap = dtm.addDataType(bfWrap, DataTypeConflictHandler.REPLACE_HANDLER);
+                    if (addedWrap instanceof Composite comp) {
+                        synthesizedComposites.add(comp);
+                    }
+                    String fieldName = (branch.size() == 1)
+                            ? branch.get(0).name
+                            : (bIdx == 0 ? "_bits" : "_bits_" + bIdx);
+                    try {
+                        union.add(addedWrap, wrapSize, fieldName, null);
+                    } catch (Exception ignored) {
+                    }
+                    bIdx++;
                 }
             }
         }
@@ -1454,6 +1495,53 @@ public final class TypeImporter {
                 typedefsCreated++;
             } catch (Exception ex) {
                 Msg.debug(this, "Skipping typedef " + te.name + ": " + ex.getMessage());
+            }
+        }
+    }
+
+    private void importConstants(TaskMonitor monitor) throws Exception {
+        if (ir.constants == null || ir.constants.isEmpty()) {
+            return;
+        }
+        Map<CategoryPath, List<IrModel.ConstantEntry>> byCat = new LinkedHashMap<>();
+        for (IrModel.ConstantEntry c : ir.constants) {
+            monitor.checkCancelled();
+            if (c.short_name == null || c.short_name.isEmpty()) {
+                continue;
+            }
+            CategoryPath cat = categoryFor(c.namespace);
+            byCat.computeIfAbsent(cat, k -> new ArrayList<>()).add(c);
+        }
+        for (Map.Entry<CategoryPath, List<IrModel.ConstantEntry>> group : byCat.entrySet()) {
+            monitor.checkCancelled();
+            int byteSize = 4;
+            for (IrModel.ConstantEntry c : group.getValue()) {
+                if (c.value < Integer.MIN_VALUE || c.value > Integer.MAX_VALUE) {
+                    byteSize = 8;
+                    break;
+                }
+            }
+            EnumDataType edt = new EnumDataType(group.getKey(), "_pdb_constants", byteSize, dtm);
+            Set<String> seenNames = new HashSet<>();
+            for (IrModel.ConstantEntry c : group.getValue()) {
+                String cname = sanitizeComponentName(c.short_name);
+                if (cname.isEmpty()) {
+                    continue;
+                }
+                if (!seenNames.add(cname)) {
+                    cname = cname + "_0x" + Long.toHexString(c.value);
+                    if (!seenNames.add(cname)) {
+                        continue;
+                    }
+                }
+                try {
+                    edt.add(cname, c.value);
+                    constantsImported++;
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
+            if (edt.getCount() > 0) {
+                dtm.addDataType(edt, DataTypeConflictHandler.REPLACE_HANDLER);
             }
         }
     }
