@@ -78,7 +78,7 @@ public class ImportPdbIr extends GhidraScript {
                 "ImportPdbIr finished in %.2fs (JSON %.2fs): enums=%d structs=%d unions=%d (anonSynth=%d padded=%d aligned=%d packed=%d) vftables=%d typedefs=%d constants=%d typeSources=%d groupByFile=%s | "
                         + "fields(placed=%d flattened=%d skipped=%d) bitfields(placed=%d failed=%d) | "
                         + "funcs(created=%d updated=%d typed=%d thiscall=%d thisElim=%d deadParams=%d customStorage=%d noRet=%d frameFlags=%d varargs=%d skipped=%d) locals(added=%d skipped=%d) labels=%d thunks=%d | "
-                        + "globals(labeled=%d typed=%d skipped=%d) publics=%d (demangled=%d strTyped=%d) vftablesTyped=%d saveRestSplit=%d importStubsTyped=%d | "
+                        + "globals(labeled=%d typed=%d skipped=%d) publics=%d (demangled=%d strTyped=%d constTyped=%d) vftablesTyped=%d saveRestSplit=%d importStubsThunked=%d importStubsTyped=%d trapStubs=%d funcsDisasm=%d staleBmCleared=%d tailCalls=%d | "
                         + "files=%d lines(added=%d skipped=%d)",
                 (tEnd - t0) / 1e9,
                 (tParse - t0) / 1e9,
@@ -120,9 +120,15 @@ public class ImportPdbIr extends GhidraScript {
                 symbolImporter.publicsLabeled,
                 symbolImporter.publicsDemangled,
                 symbolImporter.publicStringsTyped,
+                symbolImporter.publicConstantsTyped,
                 symbolImporter.vftablesTyped,
                 symbolImporter.saveRestSplit,
+                symbolImporter.importStubsThunked,
                 symbolImporter.importStubsTyped,
+                symbolImporter.trapStubsMarked,
+                symbolImporter.functionsDisassembled,
+                symbolImporter.staleBookmarksCleared,
+                symbolImporter.tailCallsMarked,
                 lineImporter.filesRegistered,
                 lineImporter.linesAdded,
                 lineImporter.linesSkipped

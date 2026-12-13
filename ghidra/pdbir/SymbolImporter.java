@@ -1,5 +1,6 @@
 package pdbir;
 
+import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.app.util.demangler.DemangledObject;
 import ghidra.app.util.demangler.DemangledString;
 import ghidra.app.util.demangler.microsoft.MicrosoftDemangler;
@@ -8,22 +9,31 @@ import ghidra.app.util.demangler.microsoft.MicrosoftMangledContext;
 import ghidra.program.database.data.DataTypeUtilities;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
-import ghidra.program.model.data.Structure;
+import ghidra.program.model.data.ArrayDataType;
 import ghidra.program.model.data.Composite;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.DataUtilities;
 import ghidra.program.model.data.DataUtilities.ClearDataMode;
+import ghidra.program.model.data.DoubleDataType;
+import ghidra.program.model.data.FloatDataType;
 import ghidra.program.model.data.FunctionDefinition;
 import ghidra.program.model.data.ParameterDefinition;
 import ghidra.program.model.data.Pointer;
 import ghidra.program.model.data.PointerDataType;
+import ghidra.program.model.data.Structure;
 import ghidra.program.model.data.VoidDataType;
 import ghidra.program.model.lang.Register;
+import ghidra.program.model.listing.Bookmark;
+import ghidra.program.model.listing.BookmarkManager;
+import ghidra.program.model.listing.BookmarkType;
+import ghidra.program.model.listing.FlowOverride;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Function.FunctionUpdateType;
 import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.FunctionManager;
 import ghidra.program.model.listing.GhidraClass;
+import ghidra.program.model.listing.Instruction;
+import ghidra.program.model.listing.Listing;
 import ghidra.program.model.listing.LocalVariableImpl;
 import ghidra.program.model.listing.Parameter;
 import ghidra.program.model.listing.ParameterImpl;
@@ -33,8 +43,10 @@ import ghidra.program.model.listing.Variable;
 import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.symbol.Namespace;
+import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.SourceType;
 import ghidra.program.model.symbol.Symbol;
+import ghidra.program.model.symbol.SymbolIterator;
 import ghidra.program.model.symbol.SymbolTable;
 import ghidra.program.model.symbol.SymbolUtilities;
 import ghidra.util.task.TaskMonitor;
@@ -84,10 +96,16 @@ public final class SymbolImporter {
     public int publicsLabeled;
     public int publicsDemangled;
     public int publicStringsTyped;
+    public int publicConstantsTyped;
     public int publicsSkipped;
     public int vftablesTyped;
     public int saveRestSplit;
+    public int importStubsThunked;
     public int importStubsTyped;
+    public int trapStubsMarked;
+    public int functionsDisassembled;
+    public int staleBookmarksCleared;
+    public int tailCallsMarked;
 
     public SymbolImporter(Program program, IrModel.IrRoot ir, TypeImporter types) {
         this.program = program;
@@ -125,10 +143,27 @@ public final class SymbolImporter {
         monitor.setMessage("PDB IR: Splitting multi-entry save/restore helpers...");
         splitSaveRestHelpers(monitor);
 
-        if (ir.metadata != null && ir.metadata.machine != null
-                && ir.metadata.machine.toLowerCase(Locale.ROOT).startsWith("powerpc")) {
-            monitor.setMessage("PDB IR: Applying Xbox 360 import stub signatures...");
-            importStubsTyped = XenonImportSignatures.apply(program, types, monitor);
+        boolean isPowerPc = ir.metadata != null && ir.metadata.machine != null
+                && ir.metadata.machine.toLowerCase(Locale.ROOT).startsWith("powerpc");
+        if (isPowerPc) {
+            monitor.setMessage("PDB IR: Applying Xbox 360 import stub thunks and signatures...");
+            XenonImportSignatures.Result stubRes = XenonImportSignatures.apply(program, types, monitor);
+            importStubsThunked = stubRes.stubsThunked();
+            importStubsTyped = stubRes.signaturesApplied();
+
+            monitor.setMessage("PDB IR: Marking PowerPC unconditional trap stubs...");
+            markUnconditionalTrapStubs(monitor);
+        }
+
+        monitor.setMessage("PDB IR: Disassembling undecoded function entries...");
+        disassembleUndecodedFunctions(monitor);
+
+        monitor.setMessage("PDB IR: Cleaning stale NoReturn fallthrough bookmarks...");
+        cleanupNoReturnFallthroughBookmarks(monitor);
+
+        if (isPowerPc) {
+            monitor.setMessage("PDB IR: Marking PowerPC tail-call branches...");
+            markTailCalls(monitor);
         }
     }
 
@@ -671,6 +706,8 @@ public final class SymbolImporter {
                         }
                     }
                 }
+            } else {
+                tryTypeConstantPoolSymbol(addr, blk, g.name != null ? g.name : g.short_name);
             }
         }
     }
@@ -791,7 +828,55 @@ public final class SymbolImporter {
                     vftablesTyped++;
                 } catch (Exception ignored) {
                 }
+            } else if (!blk.isExecute()) {
+                tryTypeConstantPoolSymbol(addr, blk, p.name != null ? p.name : p.short_name);
             }
+        }
+    }
+
+    private static final Pattern REAL32_POOL_PATTERN = Pattern.compile("^__real@[0-9a-fA-F]{8}$");
+    private static final Pattern REAL64_POOL_PATTERN = Pattern.compile("^__real@[0-9a-fA-F]{16}$");
+    private static final Pattern VEC128_POOL_PATTERN = Pattern.compile("^(?:__vmx@|__xmm@)[0-9a-fA-F]{32}$");
+
+    private boolean tryTypeConstantPoolSymbol(Address addr, MemoryBlock blk, String rawName) {
+        if (blk == null || blk.isExecute() || !blk.isInitialized() || rawName == null) {
+            return false;
+        }
+        String name = rawName.trim();
+        DataType dt;
+        if (REAL32_POOL_PATTERN.matcher(name).matches()) {
+            dt = FloatDataType.dataType;
+        } else if (REAL64_POOL_PATTERN.matcher(name).matches()) {
+            dt = DoubleDataType.dataType;
+        } else if (VEC128_POOL_PATTERN.matcher(name).matches()) {
+            dt = new ArrayDataType(FloatDataType.dataType, 4, 4, program.getDataTypeManager());
+        } else {
+            return false;
+        }
+
+        int len = dt.getLength();
+        Address end = addr.add(len - 1);
+        if (end.compareTo(blk.getEnd()) > 0 || !DataUtilities.isUndefinedRange(program, addr, end)) {
+            return false;
+        }
+
+        SymbolIterator sit = symTab.getSymbolIterator(addr.next(), true);
+        while (sit.hasNext()) {
+            Symbol s = sit.next();
+            if (s.getAddress().compareTo(end) > 0) {
+                break;
+            }
+            if (s.getSource() != SourceType.DEFAULT) {
+                return false;
+            }
+        }
+
+        try {
+            DataUtilities.createData(program, addr, dt, len, ClearDataMode.CLEAR_ALL_UNDEFINED_CONFLICT_DATA);
+            publicConstantsTyped++;
+            return true;
+        } catch (Exception ignored) {
+            return false;
         }
     }
 
@@ -904,6 +989,206 @@ public final class SymbolImporter {
         String reg = m.group(3) != null ? m.group(3) : "14";
         String candidate = kind + "_" + reg;
         return availableFixups.contains(candidate) ? candidate : null;
+    }
+
+    /**
+     * Marks 4-byte PowerPC unconditional trap stubs (e.g. {@code twi 31, r0, imm} or {@code tw 31, ...})
+     * immediately followed by {@code 0x00000000} padding as non-returning 1-instruction functions
+     * without following fallthrough into padding.
+     */
+    private void markUnconditionalTrapStubs(TaskMonitor monitor) throws Exception {
+        Listing listing = program.getListing();
+        List<Function> funcs = new ArrayList<>();
+        for (Function fn : funcMgr.getFunctions(true)) {
+            funcs.add(fn);
+        }
+        for (Function fn : funcs) {
+            monitor.checkCancelled();
+            if (fn.isThunk()) {
+                continue;
+            }
+            Address ep = fn.getEntryPoint();
+            MemoryBlock blk = memory.getBlock(ep);
+            if (blk == null || !blk.isExecute() || !blk.isInitialized()
+                    || ep.add(7).compareTo(blk.getEnd()) > 0) {
+                continue;
+            }
+            int w0 = memory.getInt(ep);
+            int w1 = memory.getInt(ep.add(4));
+            boolean isUncondTrap = ((w0 & 0xffe00000) == 0x0fe00000) || ((w0 & 0xffe007fe) == 0x7fe00008);
+            if (!isUncondTrap || w1 != 0) {
+                continue;
+            }
+
+            AddressSet singleInsn = new AddressSet(ep, ep.add(3));
+            if (fn.getBody().getNumAddresses() > 4) {
+                try {
+                    fn.setBody(singleInsn);
+                } catch (Exception ignored) {
+                }
+            }
+            if (!fn.hasNoReturn()) {
+                fn.setNoReturn(true);
+            }
+            if (listing.getInstructionAt(ep) == null) {
+                DisassembleCommand cmd = new DisassembleCommand(ep, singleInsn, false);
+                cmd.enableCodeAnalysis(false);
+                cmd.applyTo(program, monitor);
+            }
+            Instruction ins = listing.getInstructionAt(ep);
+            if (ins != null && ins.getFlowOverride() == FlowOverride.NONE) {
+                ins.setFlowOverride(FlowOverride.RETURN);
+            }
+            trapStubsMarked++;
+        }
+    }
+
+    /**
+     * Disassembles all function entry points in initialized executable blocks that
+     * have not been decoded yet (e.g. functions added by PDB import after initial disassembly).
+     */
+    private void disassembleUndecodedFunctions(TaskMonitor monitor) throws Exception {
+        AddressSet execSet = new AddressSet();
+        for (MemoryBlock blk : memory.getBlocks()) {
+            if (blk.isExecute() && blk.isInitialized()) {
+                execSet.add(blk.getStart(), blk.getEnd());
+            }
+        }
+        if (execSet.isEmpty()) {
+            return;
+        }
+        Listing listing = program.getListing();
+        AddressSet seeds = new AddressSet();
+        for (Function fn : funcMgr.getFunctions(true)) {
+            monitor.checkCancelled();
+            Address ep = fn.getEntryPoint();
+            if (!execSet.contains(ep) || listing.getInstructionAt(ep) != null) {
+                continue;
+            }
+            try {
+                if (memory.getInt(ep) == 0) {
+                    continue;
+                }
+            } catch (Exception e) {
+                continue;
+            }
+            seeds.add(ep);
+        }
+        if (seeds.isEmpty()) {
+            return;
+        }
+        DisassembleCommand cmd = new DisassembleCommand(seeds, execSet, true);
+        cmd.enableCodeAnalysis(false);
+        cmd.applyTo(program, monitor);
+        functionsDisassembled = (int) seeds.getNumAddresses();
+    }
+
+    /**
+     * Clears stale {@code Error | Bad Instruction} bookmarks on {@code 0x00000000} padding
+     * immediately following calls to {@code NoReturn} functions or terminating trap stubs,
+     * and overrides the preceding call flow so future disassembly does not fall through.
+     */
+    private void cleanupNoReturnFallthroughBookmarks(TaskMonitor monitor) throws Exception {
+        BookmarkManager bmMgr = program.getBookmarkManager();
+        Listing listing = program.getListing();
+        List<Bookmark> toRemove = new ArrayList<>();
+
+        Iterator<Bookmark> it = bmMgr.getBookmarksIterator(BookmarkType.ERROR);
+        while (it.hasNext()) {
+            monitor.checkCancelled();
+            Bookmark bm = it.next();
+            if (!"Bad Instruction".equals(bm.getCategory())) {
+                continue;
+            }
+            Address addr = bm.getAddress();
+            MemoryBlock blk = memory.getBlock(addr);
+            if (blk == null || !blk.isExecute() || !blk.isInitialized()
+                    || addr.add(3).compareTo(blk.getEnd()) > 0) {
+                continue;
+            }
+            if (memory.getInt(addr) != 0) {
+                continue;
+            }
+            if (addr.subtract(blk.getStart()) < 4) {
+                continue;
+            }
+            Address prevAddr = addr.subtract(4);
+            Instruction prevIns = listing.getInstructionAt(prevAddr);
+            if (prevIns == null) {
+                continue;
+            }
+            if (prevIns.getFlowOverride() == FlowOverride.RETURN) {
+                toRemove.add(bm);
+                continue;
+            }
+            if (prevIns.getFlowType().isCall() && !prevIns.getFlowType().isConditional()) {
+                boolean callsNoReturn = false;
+                for (Reference ref : prevIns.getReferencesFrom()) {
+                    if (ref.getReferenceType().isCall()) {
+                        Function targetFn = funcMgr.getFunctionAt(ref.getToAddress());
+                        if (targetFn != null && targetFn.hasNoReturn()) {
+                            callsNoReturn = true;
+                            break;
+                        }
+                    }
+                }
+                if (callsNoReturn) {
+                    if (prevIns.getFlowOverride() == FlowOverride.NONE) {
+                        prevIns.setFlowOverride(FlowOverride.CALL_RETURN);
+                    }
+                    toRemove.add(bm);
+                }
+            }
+        }
+
+        for (Bookmark bm : toRemove) {
+            bmMgr.removeBookmark(bm);
+        }
+        staleBookmarksCleared = toRemove.size();
+    }
+
+    /**
+     * Marks unconditional inter-function PowerPC {@code b <target>} tail branches
+     * with {@link FlowOverride#CALL_RETURN} so the decompiler emits tail calls
+     * instead of inlining callee or import-stub bodies across function boundaries.
+     */
+    private void markTailCalls(TaskMonitor monitor) throws Exception {
+        Listing listing = program.getListing();
+        for (Instruction ins : listing.getInstructions(true)) {
+            monitor.checkCancelled();
+            if (!"b".equals(ins.getMnemonicString()) || ins.getFlowOverride() != FlowOverride.NONE) {
+                continue;
+            }
+            if (!ins.getFlowType().isJump() || ins.getFlowType().isConditional()) {
+                continue;
+            }
+            Address target = null;
+            for (Reference ref : ins.getReferencesFrom()) {
+                if (ref.getReferenceType().isJump()) {
+                    target = ref.getToAddress();
+                    break;
+                }
+            }
+            if (target == null) {
+                continue;
+            }
+            Function targetFn = funcMgr.getFunctionAt(target);
+            if (targetFn == null) {
+                continue;
+            }
+            Function callerFn = funcMgr.getFunctionContaining(ins.getAddress());
+            if (callerFn == null || callerFn.equals(targetFn) || callerFn.isThunk()) {
+                continue;
+            }
+            if (callerFn.getCallFixup() != null || targetFn.getCallFixup() != null) {
+                continue;
+            }
+            if (SAVE_REST_PATTERN.matcher(targetFn.getName()).matches()) {
+                continue;
+            }
+            ins.setFlowOverride(FlowOverride.CALL_RETURN);
+            tailCallsMarked++;
+        }
     }
 
     private Namespace resolveNamespace(List<String> parts) {

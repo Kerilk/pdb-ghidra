@@ -7,7 +7,11 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 
+import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.data.BooleanDataType;
 import ghidra.program.model.data.CharDataType;
 import ghidra.program.model.data.DataType;
@@ -28,12 +32,20 @@ import ghidra.program.model.data.WideCharDataType;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Function.FunctionUpdateType;
 import ghidra.program.model.listing.FunctionManager;
+import ghidra.program.model.listing.Library;
+import ghidra.program.model.listing.Parameter;
 import ghidra.program.model.listing.ParameterImpl;
 import ghidra.program.model.listing.Program;
 import ghidra.program.model.listing.ReturnParameterImpl;
 import ghidra.program.model.listing.Variable;
+import ghidra.program.model.mem.Memory;
+import ghidra.program.model.mem.MemoryBlock;
+import ghidra.program.model.symbol.ExternalLocation;
+import ghidra.program.model.symbol.ExternalManager;
 import ghidra.program.model.symbol.Namespace;
 import ghidra.program.model.symbol.SourceType;
+import ghidra.program.model.symbol.Symbol;
+import ghidra.program.model.symbol.SymbolTable;
 import ghidra.util.exception.DuplicateNameException;
 import ghidra.util.exception.InvalidInputException;
 import ghidra.util.task.TaskMonitor;
@@ -391,11 +403,15 @@ public final class XenonImportSignatures {
         return Collections.unmodifiableMap(m);
     }
 
+    public record Result(int stubsThunked, int signaturesApplied) {
+    }
+
     /**
-     * Applies known Xbox 360 import stub signatures to matching global, non-thunk
-     * functions whose signature source is currently {@link SourceType#DEFAULT}.
+     * Converts Xbox 360 import stubs into Ghidra external thunk functions backed by
+     * {@link ExternalManager} and applies known Xbox 360 kernel/XAM/CRT signatures
+     * when PDB signature info is missing or only contains an untyped placeholder.
      */
-    public static int apply(Program program, TypeImporter types, TaskMonitor monitor) {
+    public static Result apply(Program program, TypeImporter types, TaskMonitor monitor) {
         DataTypeManager dtm = program.getDataTypeManager();
         Map<String, DataType> pdbTypes = indexDataTypes(dtm, true);
         Map<String, DataType> allTypes = indexDataTypes(dtm, false);
@@ -404,12 +420,58 @@ public final class XenonImportSignatures {
         String defaultCc = types.getDefaultCallingConventionName();
         Namespace globalNs = program.getGlobalNamespace();
         FunctionManager fm = program.getFunctionManager();
+        ExternalManager extMgr = program.getExternalManager();
+        List<String> importLibs = resolveImportLibraries(program);
 
-        int applied = 0;
+        List<Function> funcs = new ArrayList<>();
         for (Function fn : fm.getFunctions(true)) {
+            funcs.add(fn);
+        }
+
+        int thunked = 0;
+        int applied = 0;
+        for (Function fn : funcs) {
             if (monitor.isCancelled()) {
                 break;
             }
+            Integer modIdx = detectXboxImportStubModuleIndex(program, fn);
+            if (modIdx != null) {
+                boolean wasThunk = fn.isThunk();
+                boolean origNoReturn = fn.hasNoReturn();
+                Address ep = fn.getEntryPoint();
+                if (!wasThunk && fn.getBody().getNumAddresses() != 16) {
+                    try {
+                        fn.setBody(new AddressSet(ep, ep.add(15)));
+                    } catch (Exception ignored) {
+                    }
+                }
+                String libName = (modIdx >= 0 && modIdx < importLibs.size())
+                        ? importLibs.get(modIdx) : Library.UNKNOWN;
+                try {
+                    Function extFn = getOrCreateExternalFunction(extMgr, libName, fn.getName());
+                    if (extFn != null) {
+                        SigSpec spec = SIGNATURES.get(fn.getName());
+                        if (spec != null && extFn.getSignatureSource() == SourceType.DEFAULT) {
+                            if (applySpec(extFn, spec, origNoReturn, defaultCc, program, dtm, pdbTypes, allTypes, cache)) {
+                                applied++;
+                            }
+                        } else if (!wasThunk && fn.getSignatureSource() != SourceType.DEFAULT
+                                && extFn.getSignatureSource() == SourceType.DEFAULT) {
+                            copySignature(fn, extFn, defaultCc);
+                        } else if (origNoReturn && !extFn.hasNoReturn()) {
+                            extFn.setNoReturn(true);
+                        }
+
+                        if (!wasThunk || fn.getThunkedFunction(false) != extFn) {
+                            fn.setThunkedFunction(extFn);
+                            thunked++;
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+                continue;
+            }
+
             if (fn.isThunk() || fn.getSignatureSource() != SourceType.DEFAULT) {
                 continue;
             }
@@ -421,40 +483,167 @@ public final class XenonImportSignatures {
             if (spec == null) {
                 continue;
             }
-
-            DataType retType = resolveType(spec.returnType, dtm, pdbTypes, allTypes, cache);
-            List<Variable> params = new ArrayList<>(spec.paramSpecs.length);
-            try {
-                for (String pSpec : spec.paramSpecs) {
-                    int space = pSpec.lastIndexOf(' ');
-                    if (space <= 0) {
-                        continue;
-                    }
-                    String pTypeName = pSpec.substring(0, space).trim();
-                    String pName = pSpec.substring(space + 1).trim();
-                    if (pName.startsWith("*")) {
-                        pTypeName = pTypeName + " *";
-                        pName = pName.substring(1).trim();
-                    }
-                    DataType pType = resolveType(pTypeName, dtm, pdbTypes, allTypes, cache);
-                    params.add(new ParameterImpl(pName, pType, program, SourceType.IMPORTED));
-                }
-
-                ReturnParameterImpl retParam = new ReturnParameterImpl(retType, program);
-                fn.updateFunction(defaultCc, retParam, params,
-                        FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true, SourceType.IMPORTED);
-                if (spec.varArgs && !fn.hasVarArgs()) {
-                    fn.setVarArgs(true);
-                }
-                if (spec.noReturn && !fn.hasNoReturn()) {
-                    fn.setNoReturn(true);
-                }
+            if (applySpec(fn, spec, fn.hasNoReturn(), defaultCc, program, dtm, pdbTypes, allTypes, cache)) {
                 applied++;
-            } catch (InvalidInputException | DuplicateNameException e) {
-                // Skip malformed or conflicting function update
             }
         }
-        return applied;
+        return new Result(thunked, applied);
+    }
+
+    private static List<String> resolveImportLibraries(Program program) {
+        SymbolTable symTab = program.getSymbolTable();
+        Memory mem = program.getMemory();
+        TreeMap<Address, String> byAddr = new TreeMap<>();
+        final String prefix = "__IMPORT_DESCRIPTOR_";
+        for (Symbol sym : symTab.getAllSymbols(true)) {
+            String name = sym.getName();
+            if (!name.startsWith(prefix)) {
+                continue;
+            }
+            Address addr = sym.getAddress();
+            MemoryBlock blk = mem.getBlock(addr);
+            if (blk == null || blk.isExecute()) {
+                continue;
+            }
+            String lib = name.substring(prefix.length());
+            int at = lib.indexOf('@');
+            if (at > 0) {
+                lib = lib.substring(0, at);
+            }
+            if (!lib.isEmpty()) {
+                byAddr.putIfAbsent(addr, lib);
+            }
+        }
+        return new ArrayList<>(byAddr.values());
+    }
+
+    private static Integer detectXboxImportStubModuleIndex(Program program, Function fn) {
+        Address ep = fn.getEntryPoint();
+        Memory mem = program.getMemory();
+        MemoryBlock blk = mem.getBlock(ep);
+        if (blk == null || !blk.isExecute() || !blk.isInitialized()
+                || ep.add(15).compareTo(blk.getEnd()) > 0) {
+            return null;
+        }
+        try {
+            int w0 = mem.getInt(ep);
+            if ((w0 & 0xffff0000) != 0x3d600000) {
+                return null;
+            }
+            int w1 = mem.getInt(ep.add(4));
+            if ((w1 & 0xffff0000) != 0x816b0000) {
+                return null;
+            }
+            int w2 = mem.getInt(ep.add(8));
+            int w3 = mem.getInt(ep.add(12));
+            if (w2 != 0x7d6903a6 || w3 != 0x4e800420) {
+                return null;
+            }
+            long iatOff = ((((long) (short) (w0 & 0xffff)) << 16) + (short) (w1 & 0xffff)) & 0xffffffffL;
+            Address iatAddr = ep.getNewAddress(iatOff);
+            MemoryBlock iatBlk = mem.getBlock(iatAddr);
+            if (iatBlk == null || iatBlk.isExecute() || !iatBlk.isInitialized()
+                    || iatAddr.add(3).compareTo(iatBlk.getEnd()) > 0) {
+                return null;
+            }
+            int ordWord = mem.getInt(iatAddr);
+            return (ordWord >>> 16) & 0xffff;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static Function getOrCreateExternalFunction(
+            ExternalManager extMgr, String libName, String fnName)
+            throws InvalidInputException, DuplicateNameException {
+        Set<ExternalLocation> existing = extMgr.getExternalLocations(libName, fnName);
+        if (existing != null) {
+            for (ExternalLocation loc : existing) {
+                Function f = loc.getFunction();
+                if (f == null) {
+                    f = loc.createFunction();
+                }
+                if (f != null) {
+                    return f;
+                }
+            }
+        }
+        ExternalLocation created = extMgr.addExtFunction(libName, fnName, null, SourceType.IMPORTED);
+        if (created == null) {
+            return null;
+        }
+        Function fn = created.getFunction();
+        return fn != null ? fn : created.createFunction();
+    }
+
+    private static boolean applySpec(
+            Function targetFn,
+            SigSpec spec,
+            boolean preserveNoReturn,
+            String defaultCc,
+            Program program,
+            DataTypeManager dtm,
+            Map<String, DataType> pdbTypes,
+            Map<String, DataType> allTypes,
+            Map<String, DataType> cache) {
+        DataType retType = resolveType(spec.returnType, dtm, pdbTypes, allTypes, cache);
+        List<Variable> params = new ArrayList<>(spec.paramSpecs.length);
+        try {
+            for (String pSpec : spec.paramSpecs) {
+                int space = pSpec.lastIndexOf(' ');
+                if (space <= 0) {
+                    continue;
+                }
+                String pTypeName = pSpec.substring(0, space).trim();
+                String pName = pSpec.substring(space + 1).trim();
+                if (pName.startsWith("*")) {
+                    pTypeName = pTypeName + " *";
+                    pName = pName.substring(1).trim();
+                }
+                DataType pType = resolveType(pTypeName, dtm, pdbTypes, allTypes, cache);
+                params.add(new ParameterImpl(pName, pType, program, SourceType.IMPORTED));
+            }
+
+            ReturnParameterImpl retParam = new ReturnParameterImpl(retType, program);
+            targetFn.updateFunction(defaultCc, retParam, params,
+                    FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true, SourceType.IMPORTED);
+            if (spec.varArgs && !targetFn.hasVarArgs()) {
+                targetFn.setVarArgs(true);
+            }
+            if ((spec.noReturn || preserveNoReturn) && !targetFn.hasNoReturn()) {
+                targetFn.setNoReturn(true);
+            }
+            return true;
+        } catch (InvalidInputException | DuplicateNameException e) {
+            return false;
+        }
+    }
+
+    private static void copySignature(Function src, Function dst, String defaultCc) {
+        try {
+            String cc = src.getCallingConventionName();
+            if (cc == null || cc.isEmpty() || "unknown".equals(cc)) {
+                cc = defaultCc;
+            }
+            Program prog = dst.getProgram();
+            ReturnParameterImpl retParam = new ReturnParameterImpl(src.getReturnType(), prog);
+            List<Variable> params = new ArrayList<>();
+            for (Parameter p : src.getParameters()) {
+                if (p.isAutoParameter()) {
+                    continue;
+                }
+                params.add(new ParameterImpl(p.getName(), p.getDataType(), prog, SourceType.IMPORTED));
+            }
+            dst.updateFunction(cc, retParam, params,
+                    FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true, SourceType.IMPORTED);
+            if (src.hasVarArgs() && !dst.hasVarArgs()) {
+                dst.setVarArgs(true);
+            }
+            if (src.hasNoReturn() && !dst.hasNoReturn()) {
+                dst.setNoReturn(true);
+            }
+        } catch (InvalidInputException | DuplicateNameException ignored) {
+        }
     }
 
     private static Map<String, DataType> indexDataTypes(DataTypeManager dtm, boolean pdbOnly) {
