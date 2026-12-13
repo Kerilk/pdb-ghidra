@@ -116,6 +116,9 @@ public final class IrModel {
         public List<String> namespace;
         public String scope;
         public Integer type_id;
+        public Integer frame_size;
+        public boolean this_eliminated;
+        public String this_register;
         public List<VarEntry> params;
         public List<VarEntry> locals;
     }
@@ -135,6 +138,7 @@ public final class IrModel {
         public String storage;
         public String register;
         public Integer offset;
+        public boolean dead;
     }
 
     public static final class GlobalEntry {

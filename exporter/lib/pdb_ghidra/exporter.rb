@@ -19,6 +19,7 @@ module PdbGhidra
       regs[35] = "lr"
       regs[36] = "ctr"
       (0..31).each { |i| regs[42 + i] = "f#{i}" }
+      (0..127).each { |i| regs[1200 + 5 * i] = "v#{i}" }
       regs
     end.freeze
 
@@ -759,6 +760,7 @@ module PdbGhidra
 
         frag_files = collect_type_sources ? build_module_frag_files(mod, names) : nil
         cur_proc = nil
+        cur_frame_size = nil
         depth = 0
         proc_vars = []
 
@@ -767,10 +769,15 @@ module PdbGhidra
           when :s_gproc32, :s_lproc32, :s_gproc32_id, :s_lproc32_id
             if cur_proc.nil?
               cur_proc = sym
+              cur_frame_size = nil
               depth = 1
               proc_vars = []
             else
               depth += 1
+            end
+          when :s_frameproc
+            if cur_proc && depth == 1 && sym.payload
+              cur_frame_size = sym.payload.frame_size
             end
           when :s_thunk32
             if cur_proc
@@ -786,9 +793,10 @@ module PdbGhidra
             if cur_proc
               depth -= 1
               if depth <= 0
-                emit_proc(cur_proc, proc_vars, machine, canon, functions)
+                emit_proc(cur_proc, proc_vars, cur_frame_size, machine, canon, functions)
                 record_proc_class_file(cur_proc, canonical_map, frag_files, class_file_counts) if collect_type_sources
                 cur_proc = nil
+                cur_frame_size = nil
                 proc_vars = []
                 depth = 0
               end
@@ -832,7 +840,7 @@ module PdbGhidra
         end
 
         if cur_proc
-          emit_proc(cur_proc, proc_vars, machine, canon, functions)
+          emit_proc(cur_proc, proc_vars, cur_frame_size, machine, canon, functions)
           record_proc_class_file(cur_proc, canonical_map, frag_files, class_file_counts) if collect_type_sources
         end
       end
@@ -979,7 +987,7 @@ module PdbGhidra
       }
     end
 
-    def emit_proc(sym, vars, machine, canon, functions)
+    def emit_proc(sym, vars, frame_size, machine, canon, functions)
       p = sym.payload
       return unless p
 
@@ -990,7 +998,7 @@ module PdbGhidra
       ns, short = self.class.split_cpp_name(name)
       sig_tid = canon.call(p.type_index)
 
-      params, locals = partition_proc_vars(vars, sig_tid, machine, canon)
+      params, locals, this_eliminated, this_register = partition_proc_vars(vars, sig_tid, frame_size, machine, canon)
 
       entry = {
         rva:        rva,
@@ -1001,6 +1009,9 @@ module PdbGhidra
         scope:      (sym.kind == :s_gproc32 || sym.kind == :s_gproc32_id) ? "global" : "local",
         type_id:    sig_tid
       }
+      entry[:frame_size] = frame_size if frame_size
+      entry[:this_eliminated] = true if this_eliminated
+      entry[:this_register] = this_register if this_register
       entry[:params] = params unless params.empty?
       entry[:locals] = locals unless locals.empty?
 
@@ -1010,30 +1021,53 @@ module PdbGhidra
       end
     end
 
-    def partition_proc_vars(vars, sig_tid, machine, canon)
-      return [[], vars] unless sig_tid && sig_tid >= PDB::TpiStream::TYPE_INDEX_BEGIN_MIN
+    def partition_proc_vars(vars, sig_tid, frame_size, machine, canon)
+      return [[], vars, false, nil] unless sig_tid && sig_tid >= PDB::TpiStream::TYPE_INDEX_BEGIN_MIN
 
       rec = @pdb.tpi_stream[sig_tid]
-      return [[], vars] unless rec && (rec.kind == :procedure || rec.kind == :mfunction)
+      return [[], vars, false, nil] unless rec && (rec.kind == :procedure || rec.kind == :mfunction)
 
-      raw_args, = extract_arglist(rec.payload.arg_list_type)
+      raw_args, varargs = extract_arglist(rec.payload.arg_list_type)
       arg_types = raw_args.map { |ti| canon.call(ti) }
       is_method = rec.kind == :mfunction && rec.payload.this_type != 0
+      ppc = machine.start_with?("powerpc")
 
-      candidates = vars.dup
+      candidates = vars.map do |v|
+        dup_v = v.dup
+        if ppc && frame_size && dup_v[:storage] == "stack" && dup_v[:register] == "r1" && dup_v[:offset] == frame_size + 16
+          dup_v[:dead] = true
+        end
+        dup_v
+      end
+
+      this_var = nil
       if is_method && !candidates.empty?
         first_idx = candidates.index { |v| v[:name] == "this" }
-        candidates.delete_at(first_idx) if first_idx
+        this_var = candidates.delete_at(first_idx) if first_idx
       end
+
+      this_eliminated = is_method && ppc && (
+        (this_var && this_var[:dead]) ||
+        (this_var.nil? && candidates.any? { |v| v[:storage] == "register" && v[:register] == "r3" })
+      )
+      this_register = (this_var && this_var[:storage] == "register" && this_var[:register]) ? this_var[:register] : nil
 
       params = Array.new(arg_types.size)
       used = Set.new
       arg_types.each_with_index do |expected_tid, i|
         match_idx = candidates.each_with_index do |v, ci|
           next if used.include?(ci)
-          next unless param_candidate?(v, machine)
+          next unless param_candidate?(v, machine, frame_size)
 
           break ci if v[:type_id] == expected_tid
+        end
+        if !match_idx.is_a?(Integer) && composite_type_id?(expected_tid)
+          match_idx = candidates.each_with_index do |v, ci|
+            next if used.include?(ci)
+            next unless param_candidate?(v, machine, frame_size)
+
+            break ci if pointer_to_type_id?(v[:type_id], expected_tid, canon)
+          end
         end
         if match_idx.is_a?(Integer)
           used << match_idx
@@ -1041,19 +1075,48 @@ module PdbGhidra
         end
       end
 
+      unmatched_reg_param = candidates.each_with_index.any? do |v, ci|
+        !used.include?(ci) && v[:storage] == "register" && param_candidate?(v, machine, frame_size)
+      end
+      has_live_reg_param = params.any? { |v| v && v[:storage] == "register" } || !this_register.nil?
+      if ppc && !varargs && has_live_reg_param && !unmatched_reg_param
+        arg_types.each_with_index do |expected_tid, i|
+          params[i] ||= { type_id: expected_tid, dead: true }
+        end
+      end
+
       locals = candidates.each_with_index.filter_map { |v, ci| v unless used.include?(ci) }
       params = params.compact.empty? ? [] : params
-      [params, locals]
+      [params, locals, this_eliminated, this_register]
     end
 
-    def param_candidate?(var, machine)
+    def composite_type_id?(tid)
+      return false unless tid && tid >= PDB::TpiStream::TYPE_INDEX_BEGIN_MIN
+
+      rec = @pdb.tpi_stream[tid]
+      rec && COMPOSITE_KINDS.include?(rec.kind)
+    end
+
+    def pointer_to_type_id?(tid, target_tid, canon)
+      return false unless tid && tid >= PDB::TpiStream::TYPE_INDEX_BEGIN_MIN
+
+      rec = @pdb.tpi_stream[tid]
+      rec && rec.kind == :pointer && rec.payload && canon.call(rec.payload.pointee_type) == target_tid
+    end
+
+    def param_candidate?(var, machine, frame_size = nil)
       if var[:storage] == "register"
         reg = var[:register]
         return true if reg.nil?
         if machine.start_with?("powerpc")
-          return /\Ar(?:[3-9]|10)\z/.match?(reg) || /\Af(?:[1-9]|1[0-3])\z/.match?(reg)
+          return /\Ar(?:[3-9]|10)\z/.match?(reg) ||
+                 /\Af(?:[1-9]|1[0-3])\z/.match?(reg) ||
+                 /\Av(?:[1-9]|1[0-3])\z/.match?(reg)
         end
         return true
+      end
+      if machine.start_with?("powerpc") && frame_size && var[:register] == "r1"
+        return var[:offset] && var[:offset] >= frame_size + 16
       end
       # On stack, positive offsets are usually incoming/home parameter slots
       var[:offset].nil? || var[:offset] >= 0

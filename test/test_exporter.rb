@@ -593,4 +593,144 @@ class TestExporter < Minitest::Test
     assert_equal poly_base_ti, derived[:vftable_parent_id]
     assert_equal derived_ti, ir[:publics].first[:vftable_class_id]
   end
+
+  FakeFrameProc = Struct.new(:frame_size)
+
+  def test_ppc_ltcg_dead_this_dead_params_hidden_ret_and_vmx_regs
+    mgr_ti     = 0x1070
+    mgr_ptr_ti = 0x1071
+    vec_ti     = 0x1072
+    fl_empty   = 0x1073
+    args2_ti   = 0x1074
+    args3_ti   = 0x1075
+    args1_ti   = 0x1076
+    mfn_dead_this_ti = 0x1077
+    mfn_dead_mid_ti  = 0x1078
+    mfn_hid_ret_ti   = 0x1079
+    fn_vmx_ti        = 0x107a
+
+    tpi_map = {
+      mgr_ti     => FakeTypeRec.new(mgr_ti, :class, FakeClassPayload.new(0, FakeTypeProps.new(false, false), fl_empty, 0, FakeNumeric.new(0), "Mgr", nil)),
+      mgr_ptr_ti => FakeTypeRec.new(mgr_ptr_ti, :pointer, FakePointerPayload.new(FakePtrAttrs.new(:near32, 4), mgr_ti, 4, false, false)),
+      vec_ti     => FakeTypeRec.new(vec_ti, :structure, FakeClassPayload.new(0, FakeTypeProps.new(false, false), fl_empty, 0, FakeNumeric.new(16), "Vec4", nil)),
+      args2_ti   => FakeTypeRec.new(args2_ti, :arglist, FakeArgList.new([0x75, 0x74])), # uint16, int32
+      args3_ti   => FakeTypeRec.new(args3_ti, :arglist, FakeArgList.new([0x74, 0x40, 0x74])), # int32, float32, int32
+      args1_ti   => FakeTypeRec.new(args1_ti, :arglist, FakeArgList.new([0x74])),
+      mfn_dead_this_ti => FakeTypeRec.new(mfn_dead_this_ti, :mfunction, FakeMFuncPayload.new(0x74, mgr_ti, mgr_ptr_ti, :near_c, 0, args2_ti)),
+      mfn_dead_mid_ti  => FakeTypeRec.new(mfn_dead_mid_ti, :mfunction, FakeMFuncPayload.new(0x03, mgr_ti, mgr_ptr_ti, :near_c, 0, args3_ti)),
+      mfn_hid_ret_ti   => FakeTypeRec.new(mfn_hid_ret_ti, :mfunction, FakeMFuncPayload.new(vec_ti, mgr_ti, mgr_ptr_ti, :near_c, 0, args1_ti)),
+      fn_vmx_ti        => FakeTypeRec.new(fn_vmx_ti, :procedure, FakeProcPayload.new(vec_ti, :near_c, args2_ti))
+    }
+    tpi_map[args2_ti] = FakeTypeRec.new(args2_ti, :arglist, FakeArgList.new([0x75, 0x74]))
+    args_vmx_ti = 0x107b
+    tpi_map[args_vmx_ti] = FakeTypeRec.new(args_vmx_ti, :arglist, FakeArgList.new([vec_ti, vec_ti]))
+    tpi_map[fn_vmx_ti] = FakeTypeRec.new(fn_vmx_ti, :procedure, FakeProcPayload.new(vec_ti, :near_c, args_vmx_ti))
+
+    field_lists = { fl_empty => [] }
+    tpi = Object.new
+    tpi.define_singleton_method(:records) { tpi_map.values }
+    tpi.define_singleton_method(:[]) { |id| tpi_map[id] }
+
+    make_proc = lambda do |name, off, tid|
+      pr = PDB::CodeView::SymbolPayloads::Proc32.new
+      pr.name = name
+      pr.segment = 1
+      pr.offset = off
+      pr.code_size = 0x20
+      pr.type_index = tid
+      pr
+    end
+    make_reg = lambda do |name, reg, tid|
+      r = PDB::CodeView::SymbolPayloads::Register.new
+      r.name = name
+      r.register = reg
+      r.type_index = tid
+      r
+    end
+    make_rel = lambda do |name, off, tid|
+      rr = PDB::CodeView::SymbolPayloads::RegRel32.new
+      rr.name = name
+      rr.register = 2 # r1
+      rr.offset = off
+      rr.type_index = tid
+      rr
+    end
+
+    syms = [
+      # 1. Dead `this` at r1 + frame_size(96) + 16 = 112; work_no in r3 (4), room_no in r4 (5); local at r1+64 < 96
+      FakeSymRec.new(:s_gproc32, make_proc.call("Mgr::GetWork", 0x100, mfn_dead_this_ti)),
+      FakeSymRec.new(:s_frameproc, FakeFrameProc.new(96)),
+      FakeSymRec.new(:s_regrel32, make_rel.call("this", 112, mgr_ptr_ti)),
+      FakeSymRec.new(:s_regrel32, make_rel.call("local_tmp", 64, 0x74)),
+      FakeSymRec.new(:s_register, make_reg.call("work_no", 4, 0x75)),
+      FakeSymRec.new(:s_register, make_reg.call("room_no", 5, 0x74)),
+      FakeSymRec.new(:s_end, nil),
+
+      # 2. Live `this` in r3, dead middle param (float f) at r1 + frame_size(64) + 16 = 80
+      FakeSymRec.new(:s_gproc32, make_proc.call("Mgr::DeadMid", 0x200, mfn_dead_mid_ti)),
+      FakeSymRec.new(:s_frameproc, FakeFrameProc.new(64)),
+      FakeSymRec.new(:s_register, make_reg.call("this", 4, mgr_ptr_ti)),
+      FakeSymRec.new(:s_register, make_reg.call("a", 5, 0x74)),
+      FakeSymRec.new(:s_regrel32, make_rel.call("dead_f", 80, 0x40)),
+      FakeSymRec.new(:s_register, make_reg.call("b", 6, 0x74)),
+      FakeSymRec.new(:s_end, nil),
+
+      # 3. Hidden struct return in r3 -> `this` shifted to r4 (reg 5)
+      FakeSymRec.new(:s_gproc32, make_proc.call("Mgr::MakeVec", 0x300, mfn_hid_ret_ti)),
+      FakeSymRec.new(:s_frameproc, FakeFrameProc.new(80)),
+      FakeSymRec.new(:s_register, make_reg.call("this", 5, mgr_ptr_ti)),
+      FakeSymRec.new(:s_register, make_reg.call("kind", 6, 0x74)),
+      FakeSymRec.new(:s_end, nil),
+
+      # 4. VMX128 register mapping: 1205 -> v1, 1210 -> v2
+      FakeSymRec.new(:s_gproc32, make_proc.call("VecAdd", 0x400, fn_vmx_ti)),
+      FakeSymRec.new(:s_frameproc, FakeFrameProc.new(0)),
+      FakeSymRec.new(:s_register, make_reg.call("vA", 1205, vec_ti)),
+      FakeSymRec.new(:s_register, make_reg.call("vB", 1210, vec_ti)),
+      FakeSymRec.new(:s_end, nil)
+    ]
+
+    mod = Object.new
+    mod.define_singleton_method(:symbols) { syms }
+    mod.define_singleton_method(:file_checksums) { nil }
+    mod.define_singleton_method(:line_fragments) { [] }
+
+    fake_pdb = Object.new
+    fake_pdb.define_singleton_method(:resolver) { FakeResolver.new(tpi_map, field_lists) }
+    fake_pdb.define_singleton_method(:tpi_stream) { tpi }
+    fake_pdb.define_singleton_method(:dbi_stream) { FakeDbiStream.new(FakeDbiHeader.new(:powerpc_x360)) }
+    fake_pdb.define_singleton_method(:info_stream) { FakeInfoStream.new(FakeInfoHeader.new(FakeGuid.new("0000"), 1)) }
+    fake_pdb.define_singleton_method(:symbol_records) { FakeSymStream.new([], []) }
+    fake_pdb.define_singleton_method(:load_all_modules!) { { 0 => mod } }
+    fake_pdb.define_singleton_method(:names) { nil }
+    fake_pdb.define_singleton_method(:omap_from_src) { nil }
+
+    ir, = PdbGhidra::Exporter.new(fake_pdb, include_lines: false).build_ir
+    by_name = ir[:functions].each_with_object({}) { |f, h| h[f[:name]] = f }
+
+    fn1 = by_name["Mgr::GetWork"]
+    assert_equal 96, fn1[:frame_size]
+    assert_equal true, fn1[:this_eliminated]
+    assert_nil fn1[:this_register]
+    assert_equal %w[work_no room_no], fn1[:params].map { |p| p[:name] }
+    assert_equal %w[r3 r4], fn1[:params].map { |p| p[:register] }
+    assert_equal ["local_tmp"], fn1[:locals].map { |l| l[:name] }
+
+    fn2 = by_name["Mgr::DeadMid"]
+    assert_nil fn2[:this_eliminated]
+    assert_equal "r3", fn2[:this_register]
+    assert_equal 3, fn2[:params].size
+    refute fn2[:params][0][:dead]
+    assert_equal true, fn2[:params][1][:dead]
+    refute fn2[:params][2][:dead]
+    assert_equal %w[r4 r5], [fn2[:params][0][:register], fn2[:params][2][:register]]
+
+    fn3 = by_name["Mgr::MakeVec"]
+    assert_nil fn3[:this_eliminated]
+    assert_equal "r4", fn3[:this_register]
+    assert_equal "r5", fn3[:params].first[:register]
+
+    fn4 = by_name["VecAdd"]
+    assert_equal %w[v1 v2], fn4[:params].map { |p| p[:register] }
+  end
 end
