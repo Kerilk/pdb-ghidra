@@ -12,6 +12,8 @@ import ghidra.program.model.data.BooleanDataType;
 import ghidra.program.model.data.CharDataType;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.DataTypeManager;
+import ghidra.program.model.data.DoubleDataType;
+import ghidra.program.model.data.FloatDataType;
 import ghidra.program.model.data.IntegerDataType;
 import ghidra.program.model.data.PointerDataType;
 import ghidra.program.model.data.SignedDWordDataType;
@@ -37,8 +39,9 @@ import ghidra.util.exception.InvalidInputException;
 import ghidra.util.task.TaskMonitor;
 
 /**
- * Applies standard Xbox 360 {@code xboxkrnl.exe} and {@code xam.xex}
- * function signatures to external XEX import stubs that lack PDB debug info.
+ * Applies standard Xbox 360 {@code xboxkrnl.exe}, {@code xam.xex}, and
+ * CRT/runtime assembly function signatures when PDB signature info is missing
+ * or only contains an untyped placeholder.
  */
 public final class XenonImportSignatures {
 
@@ -342,6 +345,49 @@ public final class XenonImportSignatures {
         sig(m, "__C_specific_handler", "int", "PVOID ExceptionRecord", "PVOID EstablisherFrame",
                 "PVOID ContextRecord", "PVOID DispatcherContext");
 
+        // Standard C / CRT assembly implementations
+        sigNoReturn(m, "longjmp", "void", "_JUMP_BUFFER *env", "int val");
+        sig(m, "setjmp", "int", "_JUMP_BUFFER *env");
+        sig(m, "_setjmp", "int", "_JUMP_BUFFER *env");
+        sig(m, "memcpy", "PVOID", "PVOID dst", "LPCVOID src", "size_t size");
+        sig(m, "memmove", "PVOID", "PVOID dst", "LPCVOID src", "size_t size");
+        sig(m, "memset", "PVOID", "PVOID dst", "int val", "size_t size");
+        sig(m, "memcmp", "int", "LPCVOID buf1", "LPCVOID buf2", "size_t size");
+        sig(m, "strlen", "size_t", "LPCSTR str");
+        sig(m, "strcmp", "int", "LPCSTR str1", "LPCSTR str2");
+        sig(m, "strncmp", "int", "LPCSTR str1", "LPCSTR str2", "size_t maxCount");
+        sig(m, "_stricmp", "int", "LPCSTR str1", "LPCSTR str2");
+        sig(m, "_strnicmp", "int", "LPCSTR str1", "LPCSTR str2", "size_t maxCount");
+        sig(m, "strcpy", "LPSTR", "LPSTR dst", "LPCSTR src");
+        sig(m, "strncpy", "LPSTR", "LPSTR dst", "LPCSTR src", "size_t maxCount");
+        sig(m, "strcat", "LPSTR", "LPSTR dst", "LPCSTR src");
+        sig(m, "strncat", "LPSTR", "LPSTR dst", "LPCSTR src", "size_t maxCount");
+        sig(m, "strchr", "LPSTR", "LPCSTR str", "int ch");
+        sig(m, "strrchr", "LPSTR", "LPCSTR str", "int ch");
+        sig(m, "strstr", "LPSTR", "LPCSTR str", "LPCSTR substr");
+        sig(m, "wcslen", "size_t", "LPCWSTR str");
+        sig(m, "wcscmp", "int", "LPCWSTR str1", "LPCWSTR str2");
+        sig(m, "wcscpy", "LPWSTR", "LPWSTR dst", "LPCWSTR src");
+        sig(m, "wcscat", "LPWSTR", "LPWSTR dst", "LPCWSTR src");
+        sig(m, "_blkmov", "PVOID", "PVOID dst", "LPCVOID src", "size_t count");
+
+        // Xbox 360 CRT FP / runtime / XMemCpy ASM helpers
+        sig(m, "__u64tod", "double", "ULONGLONG val");
+        sig(m, "_frnd", "double", "double x");
+        sig(m, "_ctrlfp", "ULONG", "ULONG newCtrl", "ULONG mask");
+        sig(m, "_statfp", "ULONG");
+        sig(m, "_set_statfp", "void", "ULONG sw");
+        sig(m, "_FPreset", "void");
+        sig(m, "_get_fsr", "ULONG");
+        sig(m, "_set_fsr", "void", "ULONG fsr");
+        sig(m, "_NLG_Notify", "void", "PVOID dest", "PVOID frame", "int code");
+        sig(m, "__jump_unwind", "void", "PVOID TargetFrame", "PVOID TargetIp");
+        sig(m, "CopyMisalignedCachelines", "PVOID", "PVOID dst", "LPCVOID src", "size_t size");
+        sig(m, "XMemCpyStreaming128_Cached_Helper", "PVOID", "PVOID dst", "LPCVOID src", "size_t size");
+        sig(m, "XMemCpyStreaming128_Writecombined_Helper", "PVOID", "PVOID dst", "LPCVOID src", "size_t size");
+        sig(m, "XMemCpyStreaming_Unaligned_Cached_Helper", "PVOID", "PVOID dst", "LPCVOID src", "size_t size");
+        sig(m, "XMemCpyStreaming_Unaligned_Writecombined_Helper", "PVOID", "PVOID dst", "LPCVOID src", "size_t size");
+
         return Collections.unmodifiableMap(m);
     }
 
@@ -456,8 +502,24 @@ public final class XenonImportSignatures {
             Map<String, DataType> cache) {
         if (name.endsWith("*")) {
             String baseName = name.substring(0, name.length() - 1).trim();
-            DataType base = resolveType(baseName, dtm, pdbTypes, allTypes, cache);
-            return new PointerDataType(base, dtm);
+            DataType base = resolveKnownType(baseName, dtm, pdbTypes, allTypes, cache);
+            return new PointerDataType(base != null ? base : VoidDataType.dataType, dtm);
+        }
+
+        DataType known = resolveKnownType(name, dtm, pdbTypes, allTypes, cache);
+        return known != null ? known : new PointerDataType(VoidDataType.dataType, dtm);
+    }
+
+    private static DataType resolveKnownType(
+            String name,
+            DataTypeManager dtm,
+            Map<String, DataType> pdbTypes,
+            Map<String, DataType> allTypes,
+            Map<String, DataType> cache) {
+        if (name.endsWith("*")) {
+            String baseName = name.substring(0, name.length() - 1).trim();
+            DataType base = resolveKnownType(baseName, dtm, pdbTypes, allTypes, cache);
+            return new PointerDataType(base != null ? base : VoidDataType.dataType, dtm);
         }
 
         DataType dt = pdbTypes.get(name);
@@ -494,7 +556,7 @@ public final class XenonImportSignatures {
             }
         }
 
-        return new PointerDataType(VoidDataType.dataType, dtm);
+        return null;
     }
 
     private static DataType resolvePointerTarget(
@@ -554,7 +616,12 @@ public final class XenonImportSignatures {
             case "ULONG":
             case "DWORD":
             case "UINT":
+            case "size_t":
                 return UnsignedIntegerDataType.dataType;
+            case "float":
+                return FloatDataType.dataType;
+            case "double":
+                return DoubleDataType.dataType;
             case "LONGLONG":
                 return SignedQWordDataType.dataType;
             case "ULONGLONG":
