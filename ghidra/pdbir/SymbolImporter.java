@@ -33,6 +33,8 @@ import ghidra.program.model.symbol.SymbolTable;
 import ghidra.program.model.symbol.SymbolUtilities;
 import ghidra.util.task.TaskMonitor;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Applies namespaces/GhidraClasses, function definitions/signatures/parameters,
@@ -70,6 +72,7 @@ public final class SymbolImporter {
     public int publicStringsTyped;
     public int publicsSkipped;
     public int vftablesTyped;
+    public int saveRestSplit;
 
     public SymbolImporter(Program program, IrModel.IrRoot ir, TypeImporter types) {
         this.program = program;
@@ -100,6 +103,9 @@ public final class SymbolImporter {
 
         monitor.setMessage("PDB IR: Importing fallback public symbols...");
         importPublics(monitor);
+
+        monitor.setMessage("PDB IR: Splitting multi-entry save/restore helpers...");
+        splitSaveRestHelpers(monitor);
     }
 
     private void indexClassNamespaces() {
@@ -454,6 +460,117 @@ public final class SymbolImporter {
                 }
             }
         }
+    }
+
+    private static final Pattern SAVE_REST_PATTERN =
+            Pattern.compile("^__(save|rest)(gprlr|fpr|vmx)(?:_(\\d+))?$");
+
+    /**
+     * Splits multi-entry PowerPC/Xenon __save* / __rest* register-save/restore helpers
+     * (whose PDB public labels point at sequential entry points sharing one trailing blr)
+     * into disjoint single-entry functions and binds matching compiler-spec callfixups.
+     */
+    private void splitSaveRestHelpers(TaskMonitor monitor) throws Exception {
+        TreeMap<Address, String> entries = new TreeMap<>();
+        for (Symbol sym : symTab.getAllSymbols(true)) {
+            monitor.checkCancelled();
+            String name = sym.getName();
+            if (!SAVE_REST_PATTERN.matcher(name).matches()) {
+                continue;
+            }
+            Address addr = sym.getAddress();
+            MemoryBlock blk = memory.getBlock(addr);
+            if (blk == null || !blk.isExecute() || !blk.isInitialized()) {
+                continue;
+            }
+            entries.putIfAbsent(addr, name);
+        }
+        if (entries.isEmpty()) {
+            return;
+        }
+
+        Set<String> availableFixups = new HashSet<>(
+                Arrays.asList(program.getCompilerSpec().getPcodeInjectLibrary().getCallFixupNames()));
+
+        List<Map.Entry<Address, String>> ordered = new ArrayList<>(entries.entrySet());
+        int n = ordered.size();
+        int idx = 0;
+        while (idx < n) {
+            monitor.checkCancelled();
+            Address firstAddr = ordered.get(idx).getKey();
+            MemoryBlock blk = memory.getBlock(firstAddr);
+            long blkEnd = blk.getEnd().getOffset();
+            Address blrAddr = null;
+            for (long off = firstAddr.getOffset(); off + 3 <= blkEnd && off - firstAddr.getOffset() < 0x1000; off += 4) {
+                Address cur = firstAddr.getNewAddress(off);
+                if (memory.getInt(cur) == 0x4e800020) { // blr
+                    blrAddr = cur;
+                    break;
+                }
+            }
+            if (blrAddr == null) {
+                idx++;
+                continue;
+            }
+            Address groupEnd = blrAddr.add(3);
+            int endIdx = idx;
+            while (endIdx < n && ordered.get(endIdx).getKey().compareTo(groupEnd) <= 0
+                    && blk.contains(ordered.get(endIdx).getKey())) {
+                endIdx++;
+            }
+
+            // Shrink any existing multi-entry function touching [firstAddr, groupEnd] to its first instruction
+            // so creating disjoint functions per entry point cannot overlap.
+            for (int j = idx; j < endIdx; j++) {
+                Function existing = funcMgr.getFunctionContaining(ordered.get(j).getKey());
+                if (existing != null) {
+                    Address ep = existing.getEntryPoint();
+                    try {
+                        existing.setBody(new AddressSet(ep, ep));
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+
+            for (int j = idx; j < endIdx; j++) {
+                Address entryAddr = ordered.get(j).getKey();
+                String name = ordered.get(j).getValue();
+                Address sliceEnd = (j + 1 < endIdx) ? ordered.get(j + 1).getKey().previous() : groupEnd;
+                if (sliceEnd.compareTo(entryAddr) < 0) {
+                    sliceEnd = entryAddr;
+                }
+                AddressSet body = new AddressSet(entryAddr, sliceEnd);
+                Function fn = funcMgr.getFunctionAt(entryAddr);
+                try {
+                    if (fn == null) {
+                        fn = funcMgr.createFunction(name, program.getGlobalNamespace(), entryAddr, body, SourceType.IMPORTED);
+                    } else {
+                        fn.setName(name, SourceType.IMPORTED);
+                        fn.setParentNamespace(program.getGlobalNamespace());
+                        fn.setBody(body);
+                    }
+                    String fixup = resolveSaveRestCallFixup(name, availableFixups);
+                    if (fixup != null) {
+                        fn.setCallFixup(fixup);
+                    }
+                    saveRestSplit++;
+                } catch (Exception ignored) {
+                }
+            }
+
+            idx = endIdx;
+        }
+    }
+
+    private static String resolveSaveRestCallFixup(String name, Set<String> availableFixups) {
+        Matcher m = SAVE_REST_PATTERN.matcher(name);
+        if (!m.matches()) {
+            return null;
+        }
+        String kind = m.group(1) + m.group(2);
+        String reg = m.group(3) != null ? m.group(3) : "14";
+        String candidate = kind + "_" + reg;
+        return availableFixups.contains(candidate) ? candidate : null;
     }
 
     private Namespace resolveNamespace(List<String> parts) {

@@ -78,7 +78,7 @@ public class ImportPdbIr extends GhidraScript {
                 "ImportPdbIr finished in %.2fs (JSON %.2fs): enums=%d structs=%d unions=%d (anonSynth=%d padded=%d aligned=%d packed=%d) vftables=%d typedefs=%d typeSources=%d groupByFile=%s | "
                         + "fields(placed=%d flattened=%d skipped=%d) bitfields(placed=%d failed=%d) | "
                         + "funcs(created=%d updated=%d typed=%d thiscall=%d varargs=%d skipped=%d) thunks=%d | "
-                        + "globals(labeled=%d typed=%d skipped=%d) publics=%d (demangled=%d strTyped=%d) vftablesTyped=%d | "
+                        + "globals(labeled=%d typed=%d skipped=%d) publics=%d (demangled=%d strTyped=%d) vftablesTyped=%d saveRestSplit=%d | "
                         + "files=%d lines(added=%d skipped=%d)",
                 (tEnd - t0) / 1e9,
                 (tParse - t0) / 1e9,
@@ -112,6 +112,7 @@ public class ImportPdbIr extends GhidraScript {
                 symbolImporter.publicsDemangled,
                 symbolImporter.publicStringsTyped,
                 symbolImporter.vftablesTyped,
+                symbolImporter.saveRestSplit,
                 lineImporter.filesRegistered,
                 lineImporter.linesAdded,
                 lineImporter.linesSkipped
