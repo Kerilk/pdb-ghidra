@@ -261,7 +261,20 @@ public final class SymbolImporter {
         }
     }
 
+    private static boolean isUntypedAsmPlaceholder(IrModel.TypeDef tdef, IrModel.FunctionEntry f) {
+        return tdef != null
+                && "procedure".equals(tdef.kind)
+                && "ppccall".equals(tdef.calling_convention)
+                && tdef.return_type_id != null
+                && tdef.return_type_id == 3
+                && (tdef.arg_type_ids == null || tdef.arg_type_ids.isEmpty())
+                && (f.params == null || f.params.isEmpty());
+    }
+
     private void applyFunctionSignature(Function fn, IrModel.FunctionEntry f) {
+        if (isUntypedAsmPlaceholder(types.getTypeDef(f.type_id), f)) {
+            return;
+        }
         DataType dt = types.resolve(f.type_id);
         if (!(dt instanceof FunctionDefinition fdef)) {
             return;

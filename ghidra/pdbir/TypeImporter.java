@@ -80,6 +80,10 @@ public final class TypeImporter {
         return groupByFile;
     }
 
+    public IrModel.TypeDef getTypeDef(Integer id) {
+        return id == null ? null : defById.get(id);
+    }
+
     public void importAll(TaskMonitor monitor) throws Exception {
         if (ir.types != null) {
             for (IrModel.TypeDef td : ir.types) {
