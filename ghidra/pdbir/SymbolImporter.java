@@ -9,12 +9,15 @@ import ghidra.program.database.data.DataTypeUtilities;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.data.Structure;
+import ghidra.program.model.data.Composite;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.DataUtilities;
 import ghidra.program.model.data.DataUtilities.ClearDataMode;
 import ghidra.program.model.data.FunctionDefinition;
 import ghidra.program.model.data.ParameterDefinition;
 import ghidra.program.model.data.Pointer;
+import ghidra.program.model.data.PointerDataType;
+import ghidra.program.model.lang.Register;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Function.FunctionUpdateType;
 import ghidra.program.model.listing.FunctionIterator;
@@ -62,6 +65,9 @@ public final class SymbolImporter {
     public int functionsThiscall;
     public int functionsVarArgs;
     public int functionsSkipped;
+    public int functionsThisEliminated;
+    public int functionsDeadParamsDropped;
+    public int functionsCustomStorage;
     public int thunksImported;
     public int thunksSkipped;
     public int globalsLabeled;
@@ -233,8 +239,10 @@ public final class SymbolImporter {
 
             ParameterDefinition[] sigArgs = fdef.getArguments();
             List<Variable> params = new ArrayList<>(sigArgs.length);
+            List<IrModel.VarEntry> liveVarEntries = new ArrayList<>(sigArgs.length);
 
             boolean hasThis = sigArgs.length > 0 && "this".equals(sigArgs[0].getName());
+            boolean dropThis = hasThis && f.this_eliminated;
             int irParamOffset = 0;
             for (int i = 0; i < sigArgs.length; i++) {
                 ParameterDefinition pdef = sigArgs[i];
@@ -243,27 +251,51 @@ public final class SymbolImporter {
 
                 if (hasThis && i == 0) {
                     irParamOffset = 1;
-                } else {
-                    int pi = i - irParamOffset;
-                    if (f.params != null && pi >= 0 && pi < f.params.size()) {
-                        IrModel.VarEntry iv = f.params.get(pi);
-                        if (iv != null && iv.name != null && !iv.name.isEmpty()) {
-                            pname = sanitizeSymbolName(iv.name, pname);
-                        }
+                    if (dropThis) {
+                        functionsThisEliminated++;
+                        continue;
                     }
+                    params.add(new ParameterImpl(pname, ptype, program, SourceType.IMPORTED));
+                    liveVarEntries.add(null);
+                    continue;
+                }
+
+                int pi = i - irParamOffset;
+                IrModel.VarEntry iv = (f.params != null && pi >= 0 && pi < f.params.size()) ? f.params.get(pi) : null;
+                if (iv != null && iv.dead) {
+                    functionsDeadParamsDropped++;
+                    continue;
+                }
+                if (iv != null && iv.name != null && !iv.name.isEmpty()) {
+                    pname = sanitizeSymbolName(iv.name, pname);
                 }
                 params.add(new ParameterImpl(pname, ptype, program, SourceType.IMPORTED));
+                liveVarEntries.add(iv);
+            }
+
+            boolean keepThis = hasThis && !dropThis;
+            boolean shiftedForHiddenRet = false;
+            if (retDt instanceof Composite && retDt.getLength() > 0 && retDt.getLength() <= 16) {
+                if (keepThis) {
+                    shiftedForHiddenRet = "r4".equals(f.this_register);
+                } else {
+                    shiftedForHiddenRet = "r4".equals(firstLiveGprRegister(liveVarEntries));
+                }
+            }
+            if (shiftedForHiddenRet
+                    && tryApplyHiddenReturnCustomStorage(fn, f, fdef, retDt, keepThis, params, liveVarEntries)) {
+                return;
             }
 
             String cc = types.getDefaultCallingConventionName();
-            if (fdef.getCallingConventionName() != null && !fdef.getCallingConventionName().isEmpty()) {
+            if (!dropThis && fdef.getCallingConventionName() != null && !fdef.getCallingConventionName().isEmpty()) {
                 cc = fdef.getCallingConventionName();
             }
 
             List<Variable> finalParams = params;
             String finalCc = cc;
             boolean usedThiscall = false;
-            if ("__thiscall".equals(cc) && hasThis) {
+            if ("__thiscall".equals(cc) && keepThis) {
                 DataType origThisDt = sigArgs[0].getDataType();
                 DataType origThisBase = (origThisDt instanceof Pointer ptr) ? ptr.getDataType() : null;
                 boolean matchesClassStruct = false;
@@ -290,6 +322,98 @@ public final class SymbolImporter {
             functionsTyped++;
         } catch (Exception ignored) {
         }
+    }
+
+    private String firstLiveGprRegister(List<IrModel.VarEntry> liveVarEntries) {
+        for (IrModel.VarEntry iv : liveVarEntries) {
+            if (iv != null && "register".equals(iv.storage) && iv.register != null && iv.register.startsWith("r")) {
+                return iv.register;
+            }
+        }
+        return null;
+    }
+
+    private boolean tryApplyHiddenReturnCustomStorage(
+            Function fn,
+            IrModel.FunctionEntry f,
+            FunctionDefinition fdef,
+            DataType retDt,
+            boolean keepThis,
+            List<Variable> params,
+            List<IrModel.VarEntry> liveVarEntries) {
+        try {
+            Register r3 = program.getRegister("r3");
+            if (r3 == null) {
+                return false;
+            }
+            DataType ptrRet = new PointerDataType(retDt, program.getDataTypeManager());
+            ReturnParameterImpl customRet = new ReturnParameterImpl(ptrRet, r3, program);
+            List<Variable> customParams = new ArrayList<>(params.size() + 1);
+            customParams.add(new ParameterImpl("__return_storage_ptr__", ptrRet, r3, program, SourceType.IMPORTED));
+
+            for (int k = 0; k < params.size(); k++) {
+                Variable orig = params.get(k);
+                String pname = orig.getName();
+                DataType ptype = orig.getDataType();
+                if (k == 0 && keepThis) {
+                    Register reg = resolveProgramRegister(f.this_register);
+                    if (reg == null) {
+                        return false;
+                    }
+                    customParams.add(new ParameterImpl(pname, ptype, reg, program, SourceType.IMPORTED));
+                } else {
+                    IrModel.VarEntry iv = liveVarEntries.get(k);
+                    if (iv == null) {
+                        return false;
+                    }
+                    if ("register".equals(iv.storage)) {
+                        Register reg = resolveProgramRegister(iv.register);
+                        if (reg == null) {
+                            return false;
+                        }
+                        customParams.add(new ParameterImpl(pname, ptype, reg, program, SourceType.IMPORTED));
+                    } else if ("stack".equals(iv.storage) && "r1".equals(iv.register)
+                            && f.frame_size != null && iv.offset != null && iv.offset >= f.frame_size + 0x14) {
+                        int stackOff = iv.offset - f.frame_size;
+                        customParams.add(new ParameterImpl(pname, ptype, stackOff, program, SourceType.IMPORTED));
+                    } else {
+                        return false;
+                    }
+                }
+            }
+
+            fn.updateFunction(types.getDefaultCallingConventionName(), customRet, customParams,
+                    FunctionUpdateType.CUSTOM_STORAGE, true, SourceType.IMPORTED);
+            if (fdef.hasVarArgs()) {
+                fn.setVarArgs(true);
+                functionsVarArgs++;
+            }
+            functionsCustomStorage++;
+            functionsTyped++;
+            return true;
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    private Register resolveProgramRegister(String irReg) {
+        if (irReg == null || irReg.isEmpty()) {
+            return null;
+        }
+        Register reg = program.getRegister(irReg);
+        if (reg != null) {
+            return reg;
+        }
+        if (irReg.startsWith("v") && irReg.length() > 1) {
+            try {
+                int idx = Integer.parseInt(irReg.substring(1));
+                if (idx >= 0 && idx <= 31) {
+                    return program.getRegister("vs" + (32 + idx));
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return null;
     }
 
     private void importGlobals(TaskMonitor monitor) throws Exception {
