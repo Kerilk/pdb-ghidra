@@ -100,36 +100,13 @@ VUPK_OTHER_TYPE: "" is VX128_3_UIMM_TYPE=4 {}
 VUPK_OTHER_TYPE: "" is VX128_3_UIMM_TYPE=6 {}
 VUPK_OTHER_TYPE: "" is VX128_3_UIMM_TYPE=7 {}
 
-# Pcodeops retained only for complex byte/sub-byte permute, pack, unpack, log2/exp2, and unaligned load/store instructions
-define pcodeop vmx_lvsl;
-define pcodeop vmx_lvsr;
-define pcodeop vmx_lvewx;
-define pcodeop vmx_stvewx;
-define pcodeop vmx_lvlx;
-define pcodeop vmx_lvrx;
-define pcodeop vmx_stvlx;
-define pcodeop vmx_stvrx;
+# Pcodeops retained only for runtime permute, D3D pack/unpack, fp16, and log2/exp2 instructions
 define pcodeop vmx_vperm;
-define pcodeop vmx_vsldoi;
-define pcodeop vmx_vslo;
-define pcodeop vmx_vsro;
-define pcodeop vmx_vupkhsb;
-define pcodeop vmx_vupklsb;
-define pcodeop vmx_vpkshss;
-define pcodeop vmx_vpkshus;
-define pcodeop vmx_vpkswss;
-define pcodeop vmx_vpkswus;
-define pcodeop vmx_vpkuhum;
-define pcodeop vmx_vpkuhus;
-define pcodeop vmx_vpkuwum;
-define pcodeop vmx_vpkuwus;
 define pcodeop vmx_vpkd3d;
 define pcodeop vmx_vupkd3d;
 define pcodeop vmx_f16_to_f32;
 define pcodeop vmx_vexptefp;
 define pcodeop vmx_vlogefp;
-define pcodeop vmx_vcmpbfp;
-define pcodeop vmx_vcmp_cr6;
 
 # ============================================================
 # Shared big-endian 32-bit lane-wise macros (X=[96,32], Y=[64,32], Z=[32,32], W=[0,32])
@@ -598,6 +575,133 @@ macro vmx_vrlimi_rot(vd, w0, w1, w2, w3, mx, my, mz, mw) {
 	vd = d;
 }
 
+macro vmx_set_cr6_eq_zero(vr) {
+	local r:16 = vr;
+	local all_zero:1 = ((r[96,32] | r[64,32] | r[32,32] | r[0,32]) == 0:4);
+	setCrBit(cr6, 0, 0:1);
+	setCrBit(cr6, 1, 0:1);
+	setCrBit(cr6, 2, all_zero);
+	setCrBit(cr6, 3, 0:1);
+}
+
+macro vmx_cmpbfp_lane(dst, a, b) {
+	local nb:4 = b ^ 0x80000000:4;
+	local gt:1 = !(a f<= b);
+	local lt:1 = !(a f>= nb);
+	local gtz:4 = zext(gt);
+	local ltz:4 = zext(lt);
+	dst = (gtz << 31) | (ltz << 30);
+}
+
+macro vmx_cmpbfp_4(vd, va, vb) {
+	local a:16 = va;
+	local b:16 = vb;
+	local d0:4 = 0;
+	local d1:4 = 0;
+	local d2:4 = 0;
+	local d3:4 = 0;
+	vmx_cmpbfp_lane(d0, a[96,32], b[96,32]);
+	vmx_cmpbfp_lane(d1, a[64,32], b[64,32]);
+	vmx_cmpbfp_lane(d2, a[32,32], b[32,32]);
+	vmx_cmpbfp_lane(d3, a[0,32],  b[0,32]);
+	local r:16 = 0;
+	r[96,32] = d0;
+	r[64,32] = d1;
+	r[32,32] = d2;
+	r[0,32]  = d3;
+	vd = r;
+}
+
+macro vmx_lvlx_op(vd, raw_ea) {
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	local eb:4 = zext(raw_ea:1 & 0xf);
+	local sh:4 = eb << 3;
+	local q:16 = *[ram]:16 ea;
+	vd = q << sh;
+}
+
+macro vmx_lvrx_op(vd, raw_ea) {
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	local eb:4 = zext(raw_ea:1 & 0xf);
+	local rsh:4 = (16 - eb) << 3;
+	local q:16 = *[ram]:16 ea;
+	vd = q >> rsh;
+}
+
+macro vmx_stvlx_op(vs, raw_ea) {
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	local eb:4 = zext(raw_ea:1 & 0xf);
+	local sh:4 = eb << 3;
+	local z:16 = 0;
+	local ones:16 = ~z;
+	local store_mask:16 = ones >> sh;
+	local keep_mask:16 = ~store_mask;
+	local cur:16 = *[ram]:16 ea;
+	local s:16 = vs;
+	*[ram]:16 ea = (cur & keep_mask) | (s >> sh);
+}
+
+macro vmx_stvrx_op(vs, raw_ea) {
+	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
+	local eb:4 = zext(raw_ea:1 & 0xf);
+	local sh:4 = eb << 3;
+	local lsh:4 = (16 - eb) << 3;
+	local z:16 = 0;
+	local ones:16 = ~z;
+	local keep_mask:16 = ones >> sh;
+	local cur:16 = *[ram]:16 ea;
+	local s:16 = vs;
+	*[ram]:16 ea = (cur & keep_mask) | (s << lsh);
+}
+
+macro vmx_sat_s16_to_s8(dst, src) {
+	local s:2 = src;
+	local lo:1 = 0:1 - zext(s s< 0xff80:2);
+	local hi:1 = 0:1 - zext(s s> 0x007f:2);
+	local sb:1 = s:1;
+	local out:1 = (sb & ~(lo | hi)) | (0x80:1 & lo) | (0x7f:1 & hi);
+	dst = out;
+}
+
+macro vmx_sat_s16_to_u8(dst, src) {
+	local s:2 = src;
+	local ok:2 = 0:2 - zext(s s>= 0:2);
+	local hi:2 = 0:2 - zext(s s> 0x00ff:2);
+	local tmp:2 = (s & ok) | hi;
+	dst = tmp:1;
+}
+
+macro vmx_sat_u16_to_u8(dst, src) {
+	local s:2 = src;
+	local hi:2 = 0:2 - zext(s > 0x00ff:2);
+	local tmp:2 = s | hi;
+	dst = tmp:1;
+}
+
+macro vmx_sat_s32_to_s16(dst, src) {
+	local s:4 = src;
+	local lo:2 = 0:2 - zext(s s< 0xffff8000:4);
+	local hi:2 = 0:2 - zext(s s> 0x00007fff:4);
+	local sh:2 = s:2;
+	local out:2 = (sh & ~(lo | hi)) | (0x8000:2 & lo) | (0x7fff:2 & hi);
+	dst = out;
+}
+
+macro vmx_sat_s32_to_u16(dst, src) {
+	local s:4 = src;
+	local ok:4 = 0:4 - zext(s s>= 0:4);
+	local hi:4 = 0:4 - zext(s s> 0x0000ffff:4);
+	local tmp:4 = (s & ok) | hi;
+	dst = tmp:2;
+}
+
+macro vmx_sat_u32_to_u16(dst, src) {
+	local s:4 = src;
+	local hi:4 = 0:4 - zext(s > 0x0000ffff:4);
+	local tmp:4 = s | hi;
+	dst = tmp:2;
+}
+
 # ============================================================
 # Cache / unaligned vector memory helpers & ldarx (OP=31)
 # ============================================================
@@ -605,50 +709,42 @@ macro vmx_vrlimi_rot(vd, w0, w1, w2, w3, mx, my, mz, mw) {
 
 :lvlx vrD,RA_OR_ZERO,B is OP=31 & vrD & RA_OR_ZERO & B & XOP_1_10=519 & BIT_0=0 {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	vrD = vmx_lvlx(*[ram]:16 ea, raw_ea);
+	vmx_lvlx_op(vrD, raw_ea);
 }
 
 :lvlxl vrD,RA_OR_ZERO,B is OP=31 & vrD & RA_OR_ZERO & B & XOP_1_10=775 & BIT_0=0 {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	vrD = vmx_lvlx(*[ram]:16 ea, raw_ea);
+	vmx_lvlx_op(vrD, raw_ea);
 }
 
 :lvrx vrD,RA_OR_ZERO,B is OP=31 & vrD & RA_OR_ZERO & B & XOP_1_10=551 & BIT_0=0 {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	vrD = vmx_lvrx(*[ram]:16 ea, raw_ea);
+	vmx_lvrx_op(vrD, raw_ea);
 }
 
 :lvrxl vrD,RA_OR_ZERO,B is OP=31 & vrD & RA_OR_ZERO & B & XOP_1_10=807 & BIT_0=0 {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	vrD = vmx_lvrx(*[ram]:16 ea, raw_ea);
+	vmx_lvrx_op(vrD, raw_ea);
 }
 
 :stvlx vrS,RA_OR_ZERO,B is OP=31 & vrS & RA_OR_ZERO & B & XOP_1_10=647 & BIT_0=0 {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	*[ram]:16 ea = vmx_stvlx(*[ram]:16 ea, vrS, raw_ea);
+	vmx_stvlx_op(vrS, raw_ea);
 }
 
 :stvlxl vrS,RA_OR_ZERO,B is OP=31 & vrS & RA_OR_ZERO & B & XOP_1_10=903 & BIT_0=0 {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	*[ram]:16 ea = vmx_stvlx(*[ram]:16 ea, vrS, raw_ea);
+	vmx_stvlx_op(vrS, raw_ea);
 }
 
 :stvrx vrS,RA_OR_ZERO,B is OP=31 & vrS & RA_OR_ZERO & B & XOP_1_10=679 & BIT_0=0 {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	*[ram]:16 ea = vmx_stvrx(*[ram]:16 ea, vrS, raw_ea);
+	vmx_stvrx_op(vrS, raw_ea);
 }
 
 :stvrxl vrS,RA_OR_ZERO,B is OP=31 & vrS & RA_OR_ZERO & B & XOP_1_10=935 & BIT_0=0 {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	*[ram]:16 ea = vmx_stvrx(*[ram]:16 ea, vrS, raw_ea);
+	vmx_stvrx_op(vrS, raw_ea);
 }
 
 :ldarx D,RA_OR_ZERO,B is OP=31 & D & RA_OR_ZERO & B & XOP_1_10=84 & BIT_0=0 {
@@ -825,18 +921,37 @@ macro vmx_vrlimi_rot(vd, w0, w1, w2, w3, mx, my, mz, mw) {
 
 :lvsl128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x00 & VD128 & RA_OR_ZERO & B {
 	local ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	VD128 = vmx_lvsl(ea);
+	local eb:4 = zext(ea:1 & 0xf);
+	local sh:4 = eb << 3;
+	local srca:32 = 0x0001020304050607;
+	local srcb:32 = 0x08090a0b0c0d0e0f;
+	local srcc:32 = 0x1011121314151617;
+	local srcd:32 = 0x18191a1b1c1d1e1f;
+	local src:32 = (srca << 192) | (srcb << 128) | (srcc << 64) | srcd;
+	src = src << sh;
+	VD128 = src[128,128];
 }
 
 :lvsr128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x04 & VD128 & RA_OR_ZERO & B {
 	local ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	VD128 = vmx_lvsr(ea);
+	local eb:4 = zext(ea:1 & 0xf);
+	local sh:4 = eb << 3;
+	local srca:32 = 0x0001020304050607;
+	local srcb:32 = 0x08090a0b0c0d0e0f;
+	local srcc:32 = 0x1011121314151617;
+	local srcd:32 = 0x18191a1b1c1d1e1f;
+	local src:32 = (srca << 192) | (srcb << 128) | (srcc << 64) | srcd;
+	src = src >> sh;
+	VD128 = src:16;
 }
 
 :lvewx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x08 & VD128 & RA_OR_ZERO & B {
-	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffffc;
-	VD128 = vmx_lvewx(*[ram]:4 ea, raw_ea);
+	local ea:$(REGISTER_SIZE) = (RA_OR_ZERO + B) & 0xfffffffffffffffc;
+	local ebw:4 = zext(ea:1 & 0xc);
+	local lsh:4 = (12 - ebw) << 3;
+	local w:4 = *[ram]:4 ea;
+	local w16:16 = zext(w);
+	VD128 = w16 << lsh;
 }
 
 :lvx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x0c & VD128 & RA_OR_ZERO & B {
@@ -854,9 +969,12 @@ macro vmx_vrlimi_rot(vd, w0, w1, w2, w3, mx, my, mz, mw) {
 }
 
 :stvewx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x18 & VD128 & RA_OR_ZERO & B {
-	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffffc;
-	*[ram]:4 ea = vmx_stvewx(VD128, raw_ea);
+	local ea:$(REGISTER_SIZE) = (RA_OR_ZERO + B) & 0xfffffffffffffffc;
+	local ebw:4 = zext(ea:1 & 0xc);
+	local rsh:4 = (12 - ebw) << 3;
+	local s:16 = VD128;
+	local shifted:16 = s >> rsh;
+	*[ram]:4 ea = shifted:4;
 }
 
 :stvx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x1c & VD128 & RA_OR_ZERO & B {
@@ -893,53 +1011,45 @@ macro vmx_vrlimi_rot(vd, w0, w1, w2, w3, mx, my, mz, mw) {
 
 :lvlx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x40 & VD128 & RA_OR_ZERO & B {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	VD128 = vmx_lvlx(*[ram]:16 ea, raw_ea);
+	vmx_lvlx_op(VD128, raw_ea);
 }
 
 :lvrx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x44 & VD128 & RA_OR_ZERO & B {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	VD128 = vmx_lvrx(*[ram]:16 ea, raw_ea);
+	vmx_lvrx_op(VD128, raw_ea);
 }
 
 :stvlx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x50 & VD128 & RA_OR_ZERO & B {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	*[ram]:16 ea = vmx_stvlx(*[ram]:16 ea, VD128, raw_ea);
+	vmx_stvlx_op(VD128, raw_ea);
 }
 
 :stvrx128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x54 & VD128 & RA_OR_ZERO & B {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	*[ram]:16 ea = vmx_stvrx(*[ram]:16 ea, VD128, raw_ea);
+	vmx_stvrx_op(VD128, raw_ea);
 }
 
 :lvlxl128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x60 & VD128 & RA_OR_ZERO & B {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	VD128 = vmx_lvlx(*[ram]:16 ea, raw_ea);
+	vmx_lvlx_op(VD128, raw_ea);
 }
 
 :lvrxl128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x64 & VD128 & RA_OR_ZERO & B {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	VD128 = vmx_lvrx(*[ram]:16 ea, raw_ea);
+	vmx_lvrx_op(VD128, raw_ea);
 }
 
 :stvlxl128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x70 & VD128 & RA_OR_ZERO & B {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	*[ram]:16 ea = vmx_stvlx(*[ram]:16 ea, VD128, raw_ea);
+	vmx_stvlx_op(VD128, raw_ea);
 }
 
 :stvrxl128 VD128,RA_OR_ZERO,B is OP=4 & VX128_LOW2=3 & VX128_1_XO=0x74 & VD128 & RA_OR_ZERO & B {
 	local raw_ea:$(REGISTER_SIZE) = RA_OR_ZERO + B;
-	local ea:$(REGISTER_SIZE) = raw_ea & 0xfffffffffffffff0;
-	*[ram]:16 ea = vmx_stvrx(*[ram]:16 ea, VD128, raw_ea);
+	vmx_stvrx_op(VD128, raw_ea);
 }
 
-# OP=4 VX128_5 (exact word shifts for SH=0/4/8/12, pcodeop fallback for sub-word byte shifts)
+# OP=4 VX128_5 (exact word shifts for SH=0/4/8/12, full 32-byte shift for sub-word byte shifts)
 :vsldoi128 VD128,VA128,VB128,"0" is OP=4 & VX128_XO4=1 & VD128 & VA128 & VB128 & VX128_5_SH=0 {
 	VD128 = VA128;
 }
@@ -978,7 +1088,14 @@ macro vmx_vrlimi_rot(vd, w0, w1, w2, w3, mx, my, mz, mw) {
 }
 
 :vsldoi128 VD128,VA128,VB128,VSL_ODD_SH is OP=4 & VX128_XO4=1 & VD128 & VA128 & VB128 & VSL_ODD_SH {
-	VD128 = vmx_vsldoi(VA128, VB128, VSL_ODD_SH);
+	local a:16 = VA128;
+	local b:16 = VB128;
+	local a32:32 = zext(a);
+	local b32:32 = zext(b);
+	local tmp:32 = (a32 << 128) | b32;
+	local sh:4 = zext(VSL_ODD_SH) << 3;
+	tmp = tmp << sh;
+	VD128 = tmp[128,128];
 }
 
 # ============================================================
@@ -1046,43 +1163,169 @@ macro vmx_vrlimi_rot(vd, w0, w1, w2, w3, mx, my, mz, mw) {
 }
 
 :vslo128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=14 & VD128 & VA128 & VB128 {
-	VD128 = vmx_vslo(VA128, VB128);
+	local a:16 = VA128;
+	local b:16 = VB128;
+	local sh:4 = zext(b:1 & 0x78);
+	VD128 = a << sh;
 }
 
 :vsro128 VD128,VA128,VB128 is OP=5 & VX128_XO4=1 & VX128_XO6_9=15 & VD128 & VA128 & VB128 {
-	VD128 = vmx_vsro(VA128, VB128);
+	local a:16 = VA128;
+	local b:16 = VB128;
+	local sh:4 = zext(b:1 & 0x78);
+	VD128 = a >> sh;
 }
 
 :vpkshss128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=8 & VD128 & VA128 & VB128 {
-	VD128 = vmx_vpkshss(VA128, VB128);
+	local a:16 = VA128;
+	local b:16 = VB128;
+	local r:16 = 0;
+	vmx_sat_s16_to_s8(r[120,8], a[112,16]);
+	vmx_sat_s16_to_s8(r[112,8], a[96,16]);
+	vmx_sat_s16_to_s8(r[104,8], a[80,16]);
+	vmx_sat_s16_to_s8(r[96,8],  a[64,16]);
+	vmx_sat_s16_to_s8(r[88,8],  a[48,16]);
+	vmx_sat_s16_to_s8(r[80,8],  a[32,16]);
+	vmx_sat_s16_to_s8(r[72,8],  a[16,16]);
+	vmx_sat_s16_to_s8(r[64,8],  a[0,16]);
+	vmx_sat_s16_to_s8(r[56,8],  b[112,16]);
+	vmx_sat_s16_to_s8(r[48,8],  b[96,16]);
+	vmx_sat_s16_to_s8(r[40,8],  b[80,16]);
+	vmx_sat_s16_to_s8(r[32,8],  b[64,16]);
+	vmx_sat_s16_to_s8(r[24,8],  b[48,16]);
+	vmx_sat_s16_to_s8(r[16,8],  b[32,16]);
+	vmx_sat_s16_to_s8(r[8,8],   b[16,16]);
+	vmx_sat_s16_to_s8(r[0,8],   b[0,16]);
+	VD128 = r;
 }
 
 :vpkshus128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=9 & VD128 & VA128 & VB128 {
-	VD128 = vmx_vpkshus(VA128, VB128);
+	local a:16 = VA128;
+	local b:16 = VB128;
+	local r:16 = 0;
+	vmx_sat_s16_to_u8(r[120,8], a[112,16]);
+	vmx_sat_s16_to_u8(r[112,8], a[96,16]);
+	vmx_sat_s16_to_u8(r[104,8], a[80,16]);
+	vmx_sat_s16_to_u8(r[96,8],  a[64,16]);
+	vmx_sat_s16_to_u8(r[88,8],  a[48,16]);
+	vmx_sat_s16_to_u8(r[80,8],  a[32,16]);
+	vmx_sat_s16_to_u8(r[72,8],  a[16,16]);
+	vmx_sat_s16_to_u8(r[64,8],  a[0,16]);
+	vmx_sat_s16_to_u8(r[56,8],  b[112,16]);
+	vmx_sat_s16_to_u8(r[48,8],  b[96,16]);
+	vmx_sat_s16_to_u8(r[40,8],  b[80,16]);
+	vmx_sat_s16_to_u8(r[32,8],  b[64,16]);
+	vmx_sat_s16_to_u8(r[24,8],  b[48,16]);
+	vmx_sat_s16_to_u8(r[16,8],  b[32,16]);
+	vmx_sat_s16_to_u8(r[8,8],   b[16,16]);
+	vmx_sat_s16_to_u8(r[0,8],   b[0,16]);
+	VD128 = r;
 }
 
 :vpkswss128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=10 & VD128 & VA128 & VB128 {
-	VD128 = vmx_vpkswss(VA128, VB128);
+	local a:16 = VA128;
+	local b:16 = VB128;
+	local r:16 = 0;
+	vmx_sat_s32_to_s16(r[112,16], a[96,32]);
+	vmx_sat_s32_to_s16(r[96,16],  a[64,32]);
+	vmx_sat_s32_to_s16(r[80,16],  a[32,32]);
+	vmx_sat_s32_to_s16(r[64,16],  a[0,32]);
+	vmx_sat_s32_to_s16(r[48,16],  b[96,32]);
+	vmx_sat_s32_to_s16(r[32,16],  b[64,32]);
+	vmx_sat_s32_to_s16(r[16,16],  b[32,32]);
+	vmx_sat_s32_to_s16(r[0,16],   b[0,32]);
+	VD128 = r;
 }
 
 :vpkswus128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=11 & VD128 & VA128 & VB128 {
-	VD128 = vmx_vpkswus(VA128, VB128);
+	local a:16 = VA128;
+	local b:16 = VB128;
+	local r:16 = 0;
+	vmx_sat_s32_to_u16(r[112,16], a[96,32]);
+	vmx_sat_s32_to_u16(r[96,16],  a[64,32]);
+	vmx_sat_s32_to_u16(r[80,16],  a[32,32]);
+	vmx_sat_s32_to_u16(r[64,16],  a[0,32]);
+	vmx_sat_s32_to_u16(r[48,16],  b[96,32]);
+	vmx_sat_s32_to_u16(r[32,16],  b[64,32]);
+	vmx_sat_s32_to_u16(r[16,16],  b[32,32]);
+	vmx_sat_s32_to_u16(r[0,16],   b[0,32]);
+	VD128 = r;
 }
 
 :vpkuhum128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=12 & VD128 & VA128 & VB128 {
-	VD128 = vmx_vpkuhum(VA128, VB128);
+	local a:16 = VA128;
+	local b:16 = VB128;
+	local r:16 = 0;
+	r[120,8] = a[112,8];
+	r[112,8] = a[96,8];
+	r[104,8] = a[80,8];
+	r[96,8]  = a[64,8];
+	r[88,8]  = a[48,8];
+	r[80,8]  = a[32,8];
+	r[72,8]  = a[16,8];
+	r[64,8]  = a[0,8];
+	r[56,8]  = b[112,8];
+	r[48,8]  = b[96,8];
+	r[40,8]  = b[80,8];
+	r[32,8]  = b[64,8];
+	r[24,8]  = b[48,8];
+	r[16,8]  = b[32,8];
+	r[8,8]   = b[16,8];
+	r[0,8]   = b[0,8];
+	VD128 = r;
 }
 
 :vpkuhus128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=13 & VD128 & VA128 & VB128 {
-	VD128 = vmx_vpkuhus(VA128, VB128);
+	local a:16 = VA128;
+	local b:16 = VB128;
+	local r:16 = 0;
+	vmx_sat_u16_to_u8(r[120,8], a[112,16]);
+	vmx_sat_u16_to_u8(r[112,8], a[96,16]);
+	vmx_sat_u16_to_u8(r[104,8], a[80,16]);
+	vmx_sat_u16_to_u8(r[96,8],  a[64,16]);
+	vmx_sat_u16_to_u8(r[88,8],  a[48,16]);
+	vmx_sat_u16_to_u8(r[80,8],  a[32,16]);
+	vmx_sat_u16_to_u8(r[72,8],  a[16,16]);
+	vmx_sat_u16_to_u8(r[64,8],  a[0,16]);
+	vmx_sat_u16_to_u8(r[56,8],  b[112,16]);
+	vmx_sat_u16_to_u8(r[48,8],  b[96,16]);
+	vmx_sat_u16_to_u8(r[40,8],  b[80,16]);
+	vmx_sat_u16_to_u8(r[32,8],  b[64,16]);
+	vmx_sat_u16_to_u8(r[24,8],  b[48,16]);
+	vmx_sat_u16_to_u8(r[16,8],  b[32,16]);
+	vmx_sat_u16_to_u8(r[8,8],   b[16,16]);
+	vmx_sat_u16_to_u8(r[0,8],   b[0,16]);
+	VD128 = r;
 }
 
 :vpkuwum128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=14 & VD128 & VA128 & VB128 {
-	VD128 = vmx_vpkuwum(VA128, VB128);
+	local a:16 = VA128;
+	local b:16 = VB128;
+	local r:16 = 0;
+	r[112,16] = a[96,16];
+	r[96,16]  = a[64,16];
+	r[80,16]  = a[32,16];
+	r[64,16]  = a[0,16];
+	r[48,16]  = b[96,16];
+	r[32,16]  = b[64,16];
+	r[16,16]  = b[32,16];
+	r[0,16]   = b[0,16];
+	VD128 = r;
 }
 
 :vpkuwus128 VD128,VA128,VB128 is OP=5 & VX128_XO4=0 & VX128_XO6_9=15 & VD128 & VA128 & VB128 {
-	VD128 = vmx_vpkuwus(VA128, VB128);
+	local a:16 = VA128;
+	local b:16 = VB128;
+	local r:16 = 0;
+	vmx_sat_u32_to_u16(r[112,16], a[96,32]);
+	vmx_sat_u32_to_u16(r[96,16],  a[64,32]);
+	vmx_sat_u32_to_u16(r[80,16],  a[32,32]);
+	vmx_sat_u32_to_u16(r[64,16],  a[0,32]);
+	vmx_sat_u32_to_u16(r[48,16],  b[96,32]);
+	vmx_sat_u32_to_u16(r[32,16],  b[64,32]);
+	vmx_sat_u32_to_u16(r[16,16],  b[32,32]);
+	vmx_sat_u32_to_u16(r[0,16],   b[0,32]);
+	VD128 = r;
 }
 
 # ============================================================
@@ -1114,11 +1357,11 @@ macro vmx_vrlimi_rot(vd, w0, w1, w2, w3, mx, my, mz, mw) {
 }
 
 :vcmpbfp128 VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_R_RC=0 & VX128_R_XO7_9=3 & VD128 & VA128 & VB128 {
-	VD128 = vmx_vcmpbfp(VA128, VB128);
+	vmx_cmpbfp_4(VD128, VA128, VB128);
 }
 :vcmpbfp128. VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_R_RC=1 & VX128_R_XO7_9=3 & VD128 & VA128 & VB128 {
-	VD128 = vmx_vcmpbfp(VA128, VB128);
-	cr6 = vmx_vcmp_cr6(VD128);
+	vmx_cmpbfp_4(VD128, VA128, VB128);
+	vmx_set_cr6_eq_zero(VD128);
 }
 
 :vcmpequw128 VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_R_RC=0 & VX128_R_XO7_9=4 & VD128 & VA128 & VB128 {
@@ -1165,12 +1408,52 @@ macro vmx_vrlimi_rot(vd, w0, w1, w2, w3, mx, my, mz, mw) {
 	vmx_mrglw_4(VD128, VA128, VB128);
 }
 
-:vupkhsb128 VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_XO6_9=14 & VD128 & VA128 & VB128 {
-	VD128 = vmx_vupkhsb(VA128, VB128);
+:vupkhsb128 VD128,VB128 is OP=6 & VX128_3_XO=0x38 & VX128_3_UIMM=0 & VD128 & VB128 {
+	local b:16 = VB128;
+	local r:16 = 0;
+	r[112,16] = sext(b[120,8]);
+	r[96,16]  = sext(b[112,8]);
+	r[80,16]  = sext(b[104,8]);
+	r[64,16]  = sext(b[96,8]);
+	r[48,16]  = sext(b[88,8]);
+	r[32,16]  = sext(b[80,8]);
+	r[16,16]  = sext(b[72,8]);
+	r[0,16]   = sext(b[64,8]);
+	VD128 = r;
 }
 
-:vupklsb128 VD128,VA128,VB128 is OP=6 & VX128_XO4=0 & VX128_XO6_9=15 & VD128 & VA128 & VB128 {
-	VD128 = vmx_vupklsb(VA128, VB128);
+:vupklsb128 VD128,VB128 is OP=6 & VX128_3_XO=0x3c & VX128_3_UIMM=0 & VD128 & VB128 {
+	local b:16 = VB128;
+	local r:16 = 0;
+	r[112,16] = sext(b[56,8]);
+	r[96,16]  = sext(b[48,8]);
+	r[80,16]  = sext(b[40,8]);
+	r[64,16]  = sext(b[32,8]);
+	r[48,16]  = sext(b[24,8]);
+	r[32,16]  = sext(b[16,8]);
+	r[16,16]  = sext(b[8,8]);
+	r[0,16]   = sext(b[0,8]);
+	VD128 = r;
+}
+
+:vupkhsh128 VD128,VB128 is OP=6 & VX128_3_XO=0x7a & VX128_3_UIMM=0 & VD128 & VB128 {
+	local b:16 = VB128;
+	local r:16 = 0;
+	r[96,32] = sext(b[112,16]);
+	r[64,32] = sext(b[96,16]);
+	r[32,32] = sext(b[80,16]);
+	r[0,32]  = sext(b[64,16]);
+	VD128 = r;
+}
+
+:vupklsh128 VD128,VB128 is OP=6 & VX128_3_XO=0x7e & VX128_3_UIMM=0 & VD128 & VB128 {
+	local b:16 = VB128;
+	local r:16 = 0;
+	r[96,32] = sext(b[48,16]);
+	r[64,32] = sext(b[32,16]);
+	r[32,32] = sext(b[16,16]);
+	r[0,32]  = sext(b[0,16]);
+	VD128 = r;
 }
 
 # ============================================================
