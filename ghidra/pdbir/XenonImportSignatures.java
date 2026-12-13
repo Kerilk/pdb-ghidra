@@ -1,0 +1,572 @@
+package pdbir;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import ghidra.program.model.data.BooleanDataType;
+import ghidra.program.model.data.CharDataType;
+import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.DataTypeManager;
+import ghidra.program.model.data.IntegerDataType;
+import ghidra.program.model.data.PointerDataType;
+import ghidra.program.model.data.SignedDWordDataType;
+import ghidra.program.model.data.SignedQWordDataType;
+import ghidra.program.model.data.SignedWordDataType;
+import ghidra.program.model.data.UnsignedCharDataType;
+import ghidra.program.model.data.UnsignedIntegerDataType;
+import ghidra.program.model.data.UnsignedLongLongDataType;
+import ghidra.program.model.data.UnsignedShortDataType;
+import ghidra.program.model.data.VoidDataType;
+import ghidra.program.model.data.WideCharDataType;
+import ghidra.program.model.listing.Function;
+import ghidra.program.model.listing.Function.FunctionUpdateType;
+import ghidra.program.model.listing.FunctionManager;
+import ghidra.program.model.listing.ParameterImpl;
+import ghidra.program.model.listing.Program;
+import ghidra.program.model.listing.ReturnParameterImpl;
+import ghidra.program.model.listing.Variable;
+import ghidra.program.model.symbol.Namespace;
+import ghidra.program.model.symbol.SourceType;
+import ghidra.util.exception.DuplicateNameException;
+import ghidra.util.exception.InvalidInputException;
+import ghidra.util.task.TaskMonitor;
+
+/**
+ * Applies standard Xbox 360 {@code xboxkrnl.exe} and {@code xam.xex}
+ * function signatures to external XEX import stubs that lack PDB debug info.
+ */
+public final class XenonImportSignatures {
+
+    private static final class SigSpec {
+        final String returnType;
+        final boolean varArgs;
+        final boolean noReturn;
+        final String[] paramSpecs;
+
+        SigSpec(String returnType, boolean varArgs, boolean noReturn, String... paramSpecs) {
+            this.returnType = returnType;
+            this.varArgs = varArgs;
+            this.noReturn = noReturn;
+            this.paramSpecs = paramSpecs;
+        }
+    }
+
+    private static final Map<String, SigSpec> SIGNATURES = buildSignatures();
+
+    private XenonImportSignatures() {
+    }
+
+    private static void sig(Map<String, SigSpec> m, String name, String ret, String... params) {
+        m.put(name, new SigSpec(ret, false, false, params));
+    }
+
+    private static void sigVarArgs(Map<String, SigSpec> m, String name, String ret, String... params) {
+        m.put(name, new SigSpec(ret, true, false, params));
+    }
+
+    private static void sigNoReturn(Map<String, SigSpec> m, String name, String ret, String... params) {
+        m.put(name, new SigSpec(ret, false, true, params));
+    }
+
+    private static Map<String, SigSpec> buildSignatures() {
+        Map<String, SigSpec> m = new LinkedHashMap<>();
+
+        // Debugging / Runtime / Pool / Threads
+        sig(m, "DbgBreakPoint", "void");
+        sigVarArgs(m, "DbgPrint", "ULONG", "PCSTR Format");
+        sig(m, "ExAllocatePoolTypeWithTag", "PVOID", "ULONG NumberOfBytes", "ULONG Tag", "ULONG PoolType");
+        sig(m, "ExCreateThread", "NTSTATUS", "PHANDLE ThreadHandle", "ULONG StackSize", "PULONG ThreadId",
+                "PVOID ApiThreadStartup", "PKSTART_ROUTINE StartAddress", "PVOID StartContext", "ULONG CreationFlags");
+        sig(m, "ExFreePool", "void", "PVOID P");
+        sig(m, "ExGetXConfigSetting", "NTSTATUS", "USHORT Category", "USHORT Setting", "PVOID Buffer",
+                "USHORT SizeOfBuffer", "PUSHORT RequiredSize");
+        sig(m, "ExRegisterTitleTerminateNotification", "void", "PVOID Registration", "BOOLEAN Create");
+        sigNoReturn(m, "ExTerminateThread", "NTSTATUS", "NTSTATUS ExitCode");
+        sigNoReturn(m, "HalReturnToFirmware", "void", "ULONG Routine");
+
+        // I/O
+        sig(m, "IoCheckShareAccess", "NTSTATUS", "ULONG DesiredAccess", "ULONG DesiredShareAccess",
+                "PVOID FileObject", "PVOID ShareAccess", "BOOLEAN Update");
+        sig(m, "IoCompleteRequest", "void", "PVOID Irp", "CHAR PriorityBoost");
+        sig(m, "IoCreateDevice", "NTSTATUS", "PVOID DriverObject", "ULONG DeviceExtensionSize", "PSTRING DeviceName",
+                "ULONG DeviceType", "BOOLEAN Exclusive", "PVOID *DeviceObject");
+        sig(m, "IoDeleteDevice", "void", "PVOID DeviceObject");
+        sig(m, "IoInvalidDeviceRequest", "NTSTATUS", "PVOID DeviceObject", "PVOID Irp");
+        sig(m, "IoRemoveShareAccess", "void", "PVOID FileObject", "PVOID ShareAccess");
+        sig(m, "IoSetShareAccess", "void", "ULONG DesiredAccess", "ULONG DesiredShareAccess",
+                "PVOID FileObject", "PVOID ShareAccess");
+
+        // Kernel Synchronization / Spinlocks / Timers / L2
+        sig(m, "KeAcquireSpinLockAtRaisedIrql", "void", "PULONG SpinLock");
+        sigNoReturn(m, "KeBugCheck", "void", "ULONG BugCheckCode");
+        sigNoReturn(m, "KeBugCheckEx", "void", "ULONG BugCheckCode", "ULONG BugCheckParameter1",
+                "ULONG BugCheckParameter2", "ULONG BugCheckParameter3", "ULONG BugCheckParameter4");
+        sig(m, "KeDelayExecutionThread", "NTSTATUS", "CHAR WaitMode", "BOOLEAN Alertable", "PLARGE_INTEGER Interval");
+        sig(m, "KeEnableFpuExceptions", "BOOLEAN", "BOOLEAN Enable");
+        sig(m, "KeEnterCriticalRegion", "void");
+        sig(m, "KeGetCurrentProcessType", "UCHAR");
+        sig(m, "KeLeaveCriticalRegion", "void");
+        sig(m, "KeLockL2", "BOOLEAN", "ULONG WayMask", "PVOID Address", "ULONG Size", "ULONG Flags", "PVOID LockData");
+        sig(m, "KeQueryBasePriorityThread", "LONG", "PKTHREAD Thread");
+        sig(m, "KeQueryPerformanceFrequency", "ULONGLONG");
+        sig(m, "KeQuerySystemTime", "void", "PLARGE_INTEGER CurrentTime");
+        sig(m, "KeReleaseSpinLockFromRaisedIrql", "void", "PULONG SpinLock");
+        sig(m, "KeResetEvent", "LONG", "PKEVENT Event");
+        sig(m, "KeSetAffinityThread", "ULONG", "PKTHREAD Thread", "ULONG Affinity");
+        sig(m, "KeSetBasePriorityThread", "LONG", "PKTHREAD Thread", "LONG Increment");
+        sig(m, "KeSetDisableBoostThread", "BOOLEAN", "PKTHREAD Thread", "BOOLEAN Disable");
+        sig(m, "KeSetEvent", "LONG", "PKEVENT Event", "LONG Increment", "BOOLEAN Wait");
+        sig(m, "KeUnlockL2", "void", "ULONG WayMask");
+        sig(m, "KeWaitForMultipleObjects", "NTSTATUS", "ULONG Count", "PVOID *Object", "ULONG WaitType",
+                "ULONG WaitReason", "CHAR WaitMode", "BOOLEAN Alertable", "PLARGE_INTEGER Timeout", "PVOID WaitBlockArray");
+        sig(m, "KeWaitForSingleObject", "NTSTATUS", "PVOID Object", "ULONG WaitReason", "CHAR WaitMode",
+                "BOOLEAN Alertable", "PLARGE_INTEGER Timeout");
+        sig(m, "KfAcquireSpinLock", "UCHAR", "PULONG SpinLock");
+        sig(m, "KfReleaseSpinLock", "void", "PULONG SpinLock", "UCHAR NewIrql");
+
+        // Memory Manager
+        sig(m, "MmAllocatePhysicalMemoryEx", "PVOID", "ULONG Flags", "ULONG NumberOfBytes", "ULONG Protect",
+                "ULONG LowestAcceptableAddress", "ULONG HighestAcceptableAddress", "ULONG Alignment");
+        sig(m, "MmFreePhysicalMemory", "void", "ULONG Type", "PVOID BaseAddress");
+        sig(m, "MmGetPhysicalAddress", "ULONG", "PVOID BaseAddress");
+        sig(m, "MmMapIoSpace", "PVOID", "ULONG PhysicalAddress", "ULONG NumberOfBytes", "ULONG Protect");
+        sig(m, "MmQueryAddressProtect", "ULONG", "PVOID VirtualAddress");
+        sig(m, "MmQueryStatistics", "NTSTATUS", "PVOID MemoryStatistics");
+
+        // Network
+        sig(m, "NetDll_WSACleanup", "int", "ULONG CallerVersion");
+        sig(m, "NetDll_WSAStartup", "int", "ULONG CallerVersion", "WORD VersionRequested", "PVOID WSAData");
+
+        // Nt* System Services
+        sig(m, "NtAllocateVirtualMemory", "NTSTATUS", "PVOID *BaseAddress", "PULONG RegionSize",
+                "ULONG AllocationType", "ULONG Protect", "ULONG MemoryRegionType");
+        sig(m, "NtClearEvent", "NTSTATUS", "HANDLE EventHandle");
+        sig(m, "NtClose", "NTSTATUS", "HANDLE Handle");
+        sig(m, "NtCreateEvent", "NTSTATUS", "PHANDLE EventHandle", "POBJECT_ATTRIBUTES ObjectAttributes",
+                "ULONG EventType", "BOOLEAN InitialState");
+        sig(m, "NtCreateFile", "NTSTATUS", "PHANDLE FileHandle", "ULONG DesiredAccess",
+                "POBJECT_ATTRIBUTES ObjectAttributes", "PIO_STATUS_BLOCK IoStatusBlock", "PLARGE_INTEGER AllocationSize",
+                "ULONG FileAttributes", "ULONG ShareAccess", "ULONG CreateDisposition", "ULONG CreateOptions");
+        sig(m, "NtCreateSemaphore", "NTSTATUS", "PHANDLE SemaphoreHandle", "POBJECT_ATTRIBUTES ObjectAttributes",
+                "LONG InitialCount", "LONG MaximumCount");
+        sig(m, "NtDuplicateObject", "NTSTATUS", "HANDLE SourceHandle", "PHANDLE TargetHandle", "ULONG Options");
+        sig(m, "NtFlushBuffersFile", "NTSTATUS", "HANDLE FileHandle", "PIO_STATUS_BLOCK IoStatusBlock");
+        sig(m, "NtFreeVirtualMemory", "NTSTATUS", "PVOID *BaseAddress", "PULONG RegionSize", "ULONG FreeType");
+        sig(m, "NtOpenFile", "NTSTATUS", "PHANDLE FileHandle", "ULONG DesiredAccess",
+                "POBJECT_ATTRIBUTES ObjectAttributes", "PIO_STATUS_BLOCK IoStatusBlock", "ULONG ShareAccess",
+                "ULONG OpenOptions");
+        sig(m, "NtQueryDirectoryFile", "NTSTATUS", "HANDLE FileHandle", "HANDLE Event", "PVOID ApcRoutine",
+                "PVOID ApcContext", "PIO_STATUS_BLOCK IoStatusBlock", "PVOID FileInformation", "ULONG Length",
+                "PSTRING FileName", "BOOLEAN RestartScan");
+        sig(m, "NtQueryFullAttributesFile", "NTSTATUS", "POBJECT_ATTRIBUTES ObjectAttributes", "PVOID FileInformation");
+        sig(m, "NtQueryInformationFile", "NTSTATUS", "HANDLE FileHandle", "PIO_STATUS_BLOCK IoStatusBlock",
+                "PVOID FileInformation", "ULONG Length", "ULONG FileInformationClass");
+        sig(m, "NtQueryVirtualMemory", "NTSTATUS", "PVOID BaseAddress", "PVOID MemoryInformation");
+        sig(m, "NtQueryVolumeInformationFile", "NTSTATUS", "HANDLE FileHandle", "PIO_STATUS_BLOCK IoStatusBlock",
+                "PVOID FsInformation", "ULONG Length", "ULONG FsInformationClass");
+        sig(m, "NtReadFile", "NTSTATUS", "HANDLE FileHandle", "HANDLE Event", "PVOID ApcRoutine", "PVOID ApcContext",
+                "PIO_STATUS_BLOCK IoStatusBlock", "PVOID Buffer", "ULONG Length", "PLARGE_INTEGER ByteOffset");
+        sig(m, "NtReadFileScatter", "NTSTATUS", "HANDLE FileHandle", "HANDLE Event", "PVOID ApcRoutine",
+                "PVOID ApcContext", "PIO_STATUS_BLOCK IoStatusBlock", "PVOID SegmentArray", "ULONG Length",
+                "PLARGE_INTEGER ByteOffset");
+        sig(m, "NtReleaseSemaphore", "NTSTATUS", "HANDLE SemaphoreHandle", "LONG ReleaseCount", "PLONG PreviousCount");
+        sig(m, "NtResumeThread", "NTSTATUS", "HANDLE ThreadHandle", "PULONG PreviousSuspendCount");
+        sig(m, "NtSetEvent", "NTSTATUS", "HANDLE EventHandle", "PLONG PreviousState");
+        sig(m, "NtSetInformationFile", "NTSTATUS", "HANDLE FileHandle", "PIO_STATUS_BLOCK IoStatusBlock",
+                "PVOID FileInformation", "ULONG Length", "ULONG FileInformationClass");
+        sig(m, "NtSuspendThread", "NTSTATUS", "HANDLE ThreadHandle", "PULONG PreviousSuspendCount");
+        sig(m, "NtWaitForSingleObjectEx", "NTSTATUS", "HANDLE Handle", "CHAR WaitMode", "BOOLEAN Alertable",
+                "PLARGE_INTEGER Timeout");
+        sig(m, "NtWriteFile", "NTSTATUS", "HANDLE FileHandle", "HANDLE Event", "PVOID ApcRoutine", "PVOID ApcContext",
+                "PIO_STATUS_BLOCK IoStatusBlock", "PVOID Buffer", "ULONG Length", "PLARGE_INTEGER ByteOffset");
+        sig(m, "NtYieldExecution", "NTSTATUS");
+
+        // Object Manager
+        sig(m, "ObCreateSymbolicLink", "NTSTATUS", "PSTRING SymbolicLinkName", "PSTRING DeviceName");
+        sig(m, "ObDeleteSymbolicLink", "NTSTATUS", "PSTRING SymbolicLinkName");
+        sig(m, "ObDereferenceObject", "LONG", "PVOID Object");
+        sig(m, "ObIsTitleObject", "BOOLEAN", "PVOID Object");
+        sig(m, "ObLookupThreadByThreadId", "NTSTATUS", "ULONG ThreadId", "PKTHREAD *Thread");
+        sig(m, "ObOpenObjectByPointer", "NTSTATUS", "PVOID Object", "PVOID ObjectType", "PHANDLE Handle");
+        sig(m, "ObReferenceObject", "void", "PVOID Object");
+        sig(m, "ObReferenceObjectByHandle", "NTSTATUS", "HANDLE Handle", "PVOID ObjectType", "PVOID *Object");
+
+        // Rtl* Runtime Library & Critical Sections
+        sig(m, "RtlCompareMemoryUlong", "ULONG", "PVOID Source", "ULONG Length", "ULONG Pattern");
+        sig(m, "RtlCompareStringN", "LONG", "PCSTR String1", "ULONG String1Length", "PCSTR String2",
+                "ULONG String2Length", "BOOLEAN CaseInSensitive");
+        sig(m, "RtlEnterCriticalSection", "NTSTATUS", "PRTL_CRITICAL_SECTION CriticalSection");
+        sig(m, "RtlFillMemoryUlong", "void", "PVOID Destination", "ULONG Length", "ULONG Pattern");
+        sig(m, "RtlFreeAnsiString", "void", "PANSI_STRING AnsiString");
+        sig(m, "RtlImageXexHeaderField", "PVOID", "PVOID XexHeaderBase", "ULONG ImageField");
+        sig(m, "RtlInitAnsiString", "void", "PANSI_STRING DestinationString", "PCSTR SourceString");
+        sig(m, "RtlInitUnicodeString", "void", "PUNICODE_STRING DestinationString", "PCWSTR SourceString");
+        sig(m, "RtlInitializeCriticalSection", "NTSTATUS", "PRTL_CRITICAL_SECTION CriticalSection");
+        sig(m, "RtlInitializeCriticalSectionAndSpinCount", "NTSTATUS",
+                "PRTL_CRITICAL_SECTION CriticalSection", "ULONG SpinCount");
+        sig(m, "RtlLeaveCriticalSection", "NTSTATUS", "PRTL_CRITICAL_SECTION CriticalSection");
+        sig(m, "RtlMultiByteToUnicodeN", "NTSTATUS", "PWSTR UnicodeString", "ULONG MaxBytesInUnicodeString",
+                "PULONG BytesInUnicodeString", "PCSTR MultiByteString", "ULONG BytesInMultiByteString");
+        sig(m, "RtlNtStatusToDosError", "ULONG", "NTSTATUS Status");
+        sigNoReturn(m, "RtlRaiseException", "void", "PVOID ExceptionRecord");
+        sigVarArgs(m, "RtlSnprintf", "int", "LPSTR Buffer", "ULONG Size", "LPCSTR Format");
+        sigVarArgs(m, "RtlSprintf", "int", "LPSTR Buffer", "LPCSTR Format");
+        sig(m, "RtlTimeFieldsToTime", "BOOLEAN", "PVOID TimeFields", "PLARGE_INTEGER Time");
+        sig(m, "RtlTimeToTimeFields", "void", "PLARGE_INTEGER Time", "PVOID TimeFields");
+        sig(m, "RtlTryEnterCriticalSection", "BOOLEAN", "PRTL_CRITICAL_SECTION CriticalSection");
+        sig(m, "RtlUnicodeStringToAnsiString", "NTSTATUS", "PANSI_STRING DestinationString",
+                "PUNICODE_STRING SourceString", "BOOLEAN AllocateDestinationString");
+        sig(m, "RtlUnicodeToMultiByteN", "NTSTATUS", "PSTR MultiByteString", "ULONG MaxBytesInMultiByteString",
+                "PULONG BytesInMultiByteString", "PCWSTR UnicodeString", "ULONG BytesInUnicodeString");
+        sig(m, "RtlUnwind", "void", "PVOID TargetFrame", "PVOID TargetIp", "PVOID ExceptionRecord", "PVOID ReturnValue");
+        sig(m, "RtlUpcaseUnicodeChar", "WCHAR", "WCHAR SourceCharacter");
+        sig(m, "RtlVsnprintf", "int", "LPSTR Buffer", "ULONG Size", "LPCSTR Format", "PVOID ArgList");
+
+        // STFS & TLS
+        sig(m, "StfsControlDevice", "NTSTATUS", "PVOID DeviceObject", "ULONG IoControlCode", "PVOID InputBuffer",
+                "ULONG InputBufferLength", "PVOID OutputBuffer", "ULONG OutputBufferLength");
+        sig(m, "StfsCreateDevice", "NTSTATUS", "PVOID *DeviceObject", "PVOID VolumeDescriptor",
+                "PVOID BackingFile", "PVOID Parameters");
+        sig(m, "TlsAlloc", "DWORD");
+        sig(m, "TlsFree", "BOOL", "DWORD TlsIndex");
+        sig(m, "TlsGetValue", "LPVOID", "DWORD TlsIndex");
+        sig(m, "TlsSetValue", "BOOL", "DWORD TlsIndex", "LPVOID TlsValue");
+
+        // Video Driver (Vd*)
+        sig(m, "VdCallGraphicsNotificationRoutines", "void", "ULONG NotificationType", "PVOID Data");
+        sig(m, "VdEnableDisableClockGating", "void", "BOOLEAN Enable");
+        sig(m, "VdEnableRingBufferRPtrWriteBack", "void", "PVOID Ptr", "ULONG BlockSize");
+        sig(m, "VdGetCurrentDisplayGamma", "void", "PULONG GammaType", "PVOID GammaPower");
+        sig(m, "VdGetCurrentDisplayInformation", "void", "PVOID DisplayInfo");
+        sig(m, "VdGetSystemCommandBuffer", "void", "PVOID *Primary", "PVOID *Secondary");
+        sig(m, "VdInitializeEngines", "NTSTATUS", "PVOID Unk1", "PVOID Callback", "PVOID Unk2", "PVOID Unk3", "PVOID Unk4");
+        sig(m, "VdInitializeRingBuffer", "void", "PVOID RingBuffer", "ULONG Size");
+        sig(m, "VdInitializeScalerCommandBuffer", "ULONG", "ULONG a1", "ULONG a2", "ULONG a3", "ULONG a4",
+                "ULONG a5", "ULONG a6", "ULONG a7", "ULONG a8", "PVOID Buffer");
+        sig(m, "VdIsHSIOTrainingSucceeded", "BOOLEAN");
+        sig(m, "VdPersistDisplay", "BOOLEAN", "ULONG a1", "PVOID a2");
+        sig(m, "VdQueryVideoFlags", "ULONG");
+        sig(m, "VdQueryVideoMode", "void", "PXVIDEO_MODE VideoMode");
+        sig(m, "VdRetrainEDRAM", "BOOLEAN", "ULONG a1", "ULONG a2", "ULONG a3", "ULONG a4", "ULONG a5", "ULONG a6");
+        sig(m, "VdRetrainEDRAMWorker", "void", "PVOID a1");
+        sig(m, "VdSetDisplayMode", "void", "ULONG Mode", "ULONG Flags", "ULONG FrontBufferWidth",
+                "ULONG FrontBufferHeight", "PVOID FrontBuffer", "PVOID Unk");
+        sig(m, "VdSetGraphicsInterruptCallback", "void", "PVOID Callback", "PVOID UserData");
+        sig(m, "VdSetSystemCommandBufferGpuIdentifierAddress", "void", "PVOID Address");
+        sig(m, "VdShutdownEngines", "void");
+        sig(m, "VdSwap", "void", "PVOID PrimaryBuffer", "PVOID SecondaryBuffer", "PVOID Unk1", "PVOID Unk2",
+                "PVOID Unk3", "PULONG FrontBuffer", "PULONG Unk4", "PVOID Unk5");
+        sig(m, "VdVerifyMEInitCommand", "BOOLEAN", "ULONG a1", "ULONG a2");
+
+        // XAudio / XMA
+        sig(m, "XAudioGetSpeakerConfig", "HRESULT", "PULONG SpeakerConfig");
+        sig(m, "XAudioGetVoiceCategoryVolume", "HRESULT", "ULONG Category", "PVOID Volume");
+        sig(m, "XAudioRegisterRenderDriverClient", "HRESULT", "PVOID Callback", "PVOID *Driver");
+        sig(m, "XAudioSubmitRenderDriverFrame", "HRESULT", "PVOID Driver", "PVOID Data");
+        sig(m, "XAudioUnregisterRenderDriverClient", "HRESULT", "PVOID Driver");
+        sig(m, "XMACreateContext", "HRESULT", "PVOID *Context");
+        sig(m, "XMAReleaseContext", "void", "PVOID Context");
+
+        // Kernel X* Helpers & XMsg / XNotify
+        sig(m, "XGetAVPack", "DWORD");
+        sig(m, "XGetGameRegion", "DWORD");
+        sig(m, "XGetLanguage", "DWORD");
+        sig(m, "XGetLaunchData", "DWORD", "PVOID Buffer", "DWORD BufferSize");
+        sig(m, "XGetLaunchDataSize", "DWORD", "LPDWORD Size");
+        sig(m, "XGetVideoMode", "void", "PXVIDEO_MODE VideoMode");
+        sig(m, "XMsgInProcessCall", "HRESULT", "ULONG App", "ULONG Message", "ULONG Arg1", "ULONG Arg2");
+        sig(m, "XMsgStartIORequest", "HRESULT", "ULONG App", "ULONG Message", "PXOVERLAPPED Overlapped",
+                "PVOID Buffer", "ULONG BufferLength");
+        sig(m, "XMsgStartIORequestEx", "HRESULT", "ULONG App", "ULONG Message", "PXOVERLAPPED Overlapped",
+                "PVOID Buffer", "ULONG BufferLength", "PVOID SecondaryBuffer");
+        sig(m, "XNotifyGetNext", "BOOL", "HANDLE Notification", "DWORD MsgFilter", "PULONG Id", "PULONG Param");
+        sig(m, "XSetLaunchData", "DWORD", "PVOID Data", "DWORD DataSize");
+
+        // Xam* & Crypto & Xex*
+        sig(m, "XamAlloc", "HRESULT", "ULONG Flags", "ULONG Size", "PVOID *Buffer");
+        sig(m, "XamContentClose", "DWORD", "PCSTR RootName", "PXOVERLAPPED Overlapped");
+        sig(m, "XamContentCreateEnumerator", "DWORD", "DWORD UserIndex", "ULONG DeviceID", "DWORD ContentType",
+                "DWORD ContentFlags", "DWORD ItemCount", "PDWORD BufferSize", "PHANDLE EnumHandle");
+        sig(m, "XamContentCreateEx", "DWORD", "DWORD UserIndex", "PCSTR RootName", "PXCONTENT_DATA ContentData",
+                "DWORD ContentFlags", "PDWORD Disposition", "PDWORD LicenseMask", "ULONG FileCacheSize",
+                "ULONGLONG ContentSize", "PXOVERLAPPED Overlapped");
+        sig(m, "XamContentDelete", "DWORD", "DWORD UserIndex", "PXCONTENT_DATA ContentData", "PXOVERLAPPED Overlapped");
+        sig(m, "XamContentGetDeviceData", "DWORD", "ULONG DeviceID", "PVOID DeviceData");
+        sig(m, "XamEnableInactivityProcessing", "DWORD", "DWORD UserIndex", "BOOL Enable");
+        sig(m, "XamEnumerate", "DWORD", "HANDLE EnumHandle", "DWORD Flags", "PVOID Buffer", "DWORD BufferSize",
+                "PDWORD ItemsReturned", "PXOVERLAPPED Overlapped");
+        sig(m, "XamFree", "void", "PVOID Buffer");
+        sig(m, "XamGetExecutionId", "HRESULT", "PXEX_EXECUTION_ID *ExecutionId");
+        sig(m, "XamGetSystemVersion", "DWORD");
+        sig(m, "XamInputGetCapabilities", "DWORD", "DWORD UserIndex", "DWORD Flags", "PXINPUT_CAPABILITIES Capabilities");
+        sig(m, "XamInputGetKeystrokeEx", "DWORD", "DWORD UserIndex", "DWORD Flags", "PXINPUT_KEYSTROKE Keystroke");
+        sig(m, "XamInputGetState", "DWORD", "DWORD UserIndex", "DWORD Flags", "PXINPUT_STATE State");
+        sig(m, "XamInputSetState", "DWORD", "DWORD UserIndex", "DWORD Flags", "PXINPUT_VIBRATION Vibration");
+        sig(m, "XamLaunchNewImage", "void", "PCSTR ImagePath", "DWORD Flags");
+        sig(m, "XamNotifyCreateListener", "HANDLE", "ULONGLONG Areas");
+        sig(m, "XamResetInactivity", "void");
+        sig(m, "XamSessionCreateHandle", "DWORD", "PHANDLE SessionHandle");
+        sig(m, "XamSessionRefObjByHandle", "DWORD", "HANDLE SessionHandle", "PVOID *SessionObj");
+        sig(m, "XamShowDeviceSelectorUI", "DWORD", "DWORD UserIndex", "DWORD ContentType", "DWORD ContentFlags",
+                "ULONGLONG TotalRequested", "PULONG DeviceID", "PXOVERLAPPED Overlapped");
+        sig(m, "XamShowDirtyDiscErrorUI", "DWORD", "DWORD UserIndex");
+        sig(m, "XamShowGamerCardUIForXUID", "DWORD", "DWORD UserIndex", "ULONGLONG XuidPlayer");
+        sig(m, "XamShowMessageBoxUI", "DWORD", "DWORD UserIndex", "PCWSTR Title", "PCWSTR Text", "DWORD ButtonCount",
+                "LPCWSTR *Buttons", "DWORD FocusButton", "DWORD Flags", "PMESSAGEBOX_RESULT Result",
+                "PXOVERLAPPED Overlapped");
+        sig(m, "XamShowMessageBoxUIEx", "DWORD", "DWORD UserIndex", "PCWSTR Title", "PCWSTR Text", "DWORD ButtonCount",
+                "LPCWSTR *Buttons", "DWORD FocusButton", "DWORD Flags", "ULONG HelpContext",
+                "PMESSAGEBOX_RESULT Result", "PXOVERLAPPED Overlapped");
+        sig(m, "XamShowSigninUI", "DWORD", "DWORD PaneCount", "DWORD Flags");
+        sigNoReturn(m, "XamTerminateTitle", "void");
+        sig(m, "XamUserCreateAchievementEnumerator", "DWORD", "DWORD TitleId", "DWORD UserIndex", "ULONGLONG Xuid",
+                "DWORD DetailFlags", "DWORD StartingIndex", "DWORD Count", "PDWORD BufferSize", "PHANDLE EnumHandle");
+        sig(m, "XamUserCreateStatsEnumerator", "DWORD", "DWORD TitleId", "DWORD UserIndex", "DWORD NumStats",
+                "DWORD SpecCount", "PVOID Specs", "PDWORD BufferSize", "PHANDLE EnumHandle");
+        sig(m, "XamUserGetName", "DWORD", "DWORD UserIndex", "LPSTR UserName", "DWORD UserNameLength");
+        sig(m, "XamUserGetSigninInfo", "DWORD", "DWORD UserIndex", "DWORD Flags", "PXUSER_SIGNIN_INFO SigninInfo");
+        sig(m, "XamUserGetSigninState", "ULONG", "DWORD UserIndex");
+        sig(m, "XamUserGetXUID", "DWORD", "DWORD UserIndex", "DWORD Flags", "PULONGLONG Xuid");
+        sig(m, "XamUserReadProfileSettings", "DWORD", "DWORD TitleId", "DWORD UserIndex", "DWORD NumSettingIds",
+                "PDWORD SettingIds", "PDWORD SettingSize", "PVOID Settings", "PXOVERLAPPED Overlapped");
+        sig(m, "XeCryptSha", "void", "PVOID Input1", "ULONG Input1Size", "PVOID Input2", "ULONG Input2Size",
+                "PVOID Input3", "ULONG Input3Size", "PVOID Digest", "ULONG DigestSize");
+        sig(m, "XexCheckExecutablePrivilege", "BOOLEAN", "ULONG Privilege");
+        sig(m, "XexGetModuleHandle", "NTSTATUS", "PCSTR ModuleName", "PHANDLE ModuleHandle");
+        sig(m, "XexGetProcedureAddress", "NTSTATUS", "HANDLE ModuleHandle", "ULONG Ordinal", "PVOID *ProcedureAddress");
+        sig(m, "__C_specific_handler", "int", "PVOID ExceptionRecord", "PVOID EstablisherFrame",
+                "PVOID ContextRecord", "PVOID DispatcherContext");
+
+        return Collections.unmodifiableMap(m);
+    }
+
+    /**
+     * Applies known Xbox 360 import stub signatures to matching global, non-thunk
+     * functions whose signature source is currently {@link SourceType#DEFAULT}.
+     */
+    public static int apply(Program program, TypeImporter types, TaskMonitor monitor) {
+        DataTypeManager dtm = program.getDataTypeManager();
+        Map<String, DataType> pdbTypes = indexDataTypes(dtm, true);
+        Map<String, DataType> allTypes = indexDataTypes(dtm, false);
+        Map<String, DataType> cache = new HashMap<>();
+
+        String defaultCc = types.getDefaultCallingConventionName();
+        Namespace globalNs = program.getGlobalNamespace();
+        FunctionManager fm = program.getFunctionManager();
+
+        int applied = 0;
+        for (Function fn : fm.getFunctions(true)) {
+            if (monitor.isCancelled()) {
+                break;
+            }
+            if (fn.isThunk() || fn.getSignatureSource() != SourceType.DEFAULT) {
+                continue;
+            }
+            Namespace ns = fn.getParentNamespace();
+            if (ns != null && !ns.equals(globalNs) && !ns.isGlobal()) {
+                continue;
+            }
+            SigSpec spec = SIGNATURES.get(fn.getName());
+            if (spec == null) {
+                continue;
+            }
+
+            DataType retType = resolveType(spec.returnType, dtm, pdbTypes, allTypes, cache);
+            List<Variable> params = new ArrayList<>(spec.paramSpecs.length);
+            try {
+                for (String pSpec : spec.paramSpecs) {
+                    int space = pSpec.lastIndexOf(' ');
+                    if (space <= 0) {
+                        continue;
+                    }
+                    String pTypeName = pSpec.substring(0, space).trim();
+                    String pName = pSpec.substring(space + 1).trim();
+                    if (pName.startsWith("*")) {
+                        pTypeName = pTypeName + " *";
+                        pName = pName.substring(1).trim();
+                    }
+                    DataType pType = resolveType(pTypeName, dtm, pdbTypes, allTypes, cache);
+                    params.add(new ParameterImpl(pName, pType, program, SourceType.IMPORTED));
+                }
+
+                ReturnParameterImpl retParam = new ReturnParameterImpl(retType, program);
+                fn.updateFunction(defaultCc, retParam, params,
+                        FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS, true, SourceType.IMPORTED);
+                if (spec.varArgs && !fn.hasVarArgs()) {
+                    fn.setVarArgs(true);
+                }
+                if (spec.noReturn && !fn.hasNoReturn()) {
+                    fn.setNoReturn(true);
+                }
+                applied++;
+            } catch (InvalidInputException | DuplicateNameException e) {
+                // Skip malformed or conflicting function update
+            }
+        }
+        return applied;
+    }
+
+    private static Map<String, DataType> indexDataTypes(DataTypeManager dtm, boolean pdbOnly) {
+        Map<String, DataType> map = new HashMap<>();
+        Iterator<DataType> it = dtm.getAllDataTypes();
+        while (it.hasNext()) {
+            DataType dt = it.next();
+            String path = dt.getCategoryPath().getPath();
+            boolean inPdb = path.equals("/PDB") || path.startsWith("/PDB/");
+            if (pdbOnly != inPdb) {
+                continue;
+            }
+            // Prefer top-level /PDB entry if duplicate names exist in subpaths
+            if (pdbOnly && path.equals("/PDB")) {
+                map.put(dt.getName(), dt);
+            } else {
+                map.putIfAbsent(dt.getName(), dt);
+            }
+        }
+        return map;
+    }
+
+    private static DataType resolveType(
+            String rawName,
+            DataTypeManager dtm,
+            Map<String, DataType> pdbTypes,
+            Map<String, DataType> allTypes,
+            Map<String, DataType> cache) {
+        String name = rawName.trim();
+        DataType cached = cache.get(name);
+        if (cached != null) {
+            return cached;
+        }
+
+        DataType resolved = resolveTypeUncached(name, dtm, pdbTypes, allTypes, cache);
+        cache.put(name, resolved);
+        return resolved;
+    }
+
+    private static DataType resolveTypeUncached(
+            String name,
+            DataTypeManager dtm,
+            Map<String, DataType> pdbTypes,
+            Map<String, DataType> allTypes,
+            Map<String, DataType> cache) {
+        if (name.endsWith("*")) {
+            String baseName = name.substring(0, name.length() - 1).trim();
+            DataType base = resolveType(baseName, dtm, pdbTypes, allTypes, cache);
+            return new PointerDataType(base, dtm);
+        }
+
+        DataType dt = pdbTypes.get(name);
+        if (dt != null) {
+            return dt;
+        }
+        dt = allTypes.get(name);
+        if (dt != null) {
+            return dt;
+        }
+
+        DataType primitive = resolveBuiltinPrimitive(name, dtm);
+        if (primitive != null) {
+            return primitive;
+        }
+
+        if (name.startsWith("LP") && name.length() > 2) {
+            String suffix = name.substring(2);
+            if (suffix.startsWith("C") && suffix.length() > 1) {
+                suffix = suffix.substring(1);
+            }
+            DataType target = resolvePointerTarget(suffix, dtm, pdbTypes, allTypes, cache);
+            if (target != null) {
+                return new PointerDataType(target, dtm);
+            }
+        } else if (name.startsWith("P") && name.length() > 1) {
+            String suffix = name.substring(1);
+            if (suffix.startsWith("C") && suffix.length() > 1) {
+                suffix = suffix.substring(1);
+            }
+            DataType target = resolvePointerTarget(suffix, dtm, pdbTypes, allTypes, cache);
+            if (target != null) {
+                return new PointerDataType(target, dtm);
+            }
+        }
+
+        return new PointerDataType(VoidDataType.dataType, dtm);
+    }
+
+    private static DataType resolvePointerTarget(
+            String suffix,
+            DataTypeManager dtm,
+            Map<String, DataType> pdbTypes,
+            Map<String, DataType> allTypes,
+            Map<String, DataType> cache) {
+        if (suffix.equals("STR")) {
+            return CharDataType.dataType;
+        }
+        if (suffix.equals("WSTR")) {
+            return WideCharDataType.dataType;
+        }
+        if (suffix.equals("VOID")) {
+            return VoidDataType.dataType;
+        }
+        DataType dt = pdbTypes.get(suffix);
+        if (dt != null) {
+            return dt;
+        }
+        dt = allTypes.get(suffix);
+        if (dt != null) {
+            return dt;
+        }
+        return resolveBuiltinPrimitive(suffix, dtm);
+    }
+
+    private static DataType resolveBuiltinPrimitive(String name, DataTypeManager dtm) {
+        switch (name) {
+            case "void":
+            case "VOID":
+                return VoidDataType.dataType;
+            case "bool":
+                return BooleanDataType.dataType;
+            case "BOOLEAN":
+            case "BYTE":
+            case "UCHAR":
+                return UnsignedCharDataType.dataType;
+            case "CHAR":
+                return CharDataType.dataType;
+            case "WCHAR":
+                return WideCharDataType.dataType;
+            case "SHORT":
+                return SignedWordDataType.dataType;
+            case "USHORT":
+            case "WORD":
+                return UnsignedShortDataType.dataType;
+            case "int":
+            case "INT":
+            case "BOOL":
+                return IntegerDataType.dataType;
+            case "LONG":
+            case "NTSTATUS":
+            case "HRESULT":
+                return SignedDWordDataType.dataType;
+            case "ULONG":
+            case "DWORD":
+            case "UINT":
+                return UnsignedIntegerDataType.dataType;
+            case "LONGLONG":
+                return SignedQWordDataType.dataType;
+            case "ULONGLONG":
+                return UnsignedLongLongDataType.dataType;
+            case "PVOID":
+            case "LPVOID":
+            case "LPCVOID":
+            case "HANDLE":
+            case "PKSTART_ROUTINE":
+                return new PointerDataType(VoidDataType.dataType, dtm);
+            default:
+                return null;
+        }
+    }
+}

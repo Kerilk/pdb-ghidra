@@ -87,6 +87,7 @@ public final class SymbolImporter {
     public int publicsSkipped;
     public int vftablesTyped;
     public int saveRestSplit;
+    public int importStubsTyped;
 
     public SymbolImporter(Program program, IrModel.IrRoot ir, TypeImporter types) {
         this.program = program;
@@ -123,6 +124,12 @@ public final class SymbolImporter {
 
         monitor.setMessage("PDB IR: Splitting multi-entry save/restore helpers...");
         splitSaveRestHelpers(monitor);
+
+        if (ir.metadata != null && ir.metadata.machine != null
+                && ir.metadata.machine.toLowerCase(Locale.ROOT).startsWith("powerpc")) {
+            monitor.setMessage("PDB IR: Applying Xbox 360 import stub signatures...");
+            importStubsTyped = XenonImportSignatures.apply(program, types, monitor);
+        }
     }
 
     private void indexClassNamespaces() {
