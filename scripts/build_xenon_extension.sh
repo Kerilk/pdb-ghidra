@@ -56,6 +56,15 @@ if [[ ! -f "$PPC_LANG_DIR/altivec.sinc" ]]; then
   exit 1
 fi
 
+if [[ ! -f "$PPC_LANG_DIR/ppc_64.pspec" ]]; then
+  echo "PowerPC processor spec not found at $PPC_LANG_DIR/ppc_64.pspec" >&2
+  exit 1
+fi
+if [[ ! -f "$GHIDRA_HOME/LICENSE" ]]; then
+  echo "Ghidra LICENSE file not found at $GHIDRA_HOME/LICENSE" >&2
+  exit 1
+fi
+
 BUILD_TMP="$(mktemp -d)"
 cleanup() {
   rm -rf "$BUILD_TMP"
@@ -70,13 +79,15 @@ cp "$PPC_LANG_DIR"/*.sinc "$SINC_TMP/"
 cp "$EXT_SRC/data/languages/ppc_64_xenon_be.slaspec" "$SINC_TMP/"
 cp "$EXT_SRC/data/languages/vmx128.sinc" "$SINC_TMP/"
 
-# Keep AltiVec 1.0 (before Power ISA 2.07+ additions that reuse VMX128 OP=4 encodings)
-# and inject VX128 bitfield definitions into instr(32) inside ppc_common.sinc.
+# Keep AltiVec 1.0 (before Power ISA 2.07+ additions that reuse VMX128 OP=4 encodings),
+# inject VX128 bitfield definitions into instr(32) inside ppc_common.sinc,
+# and derive ppc_64_xenon.pspec from the installed Ghidra ppc_64.pspec.
 python3 - "$PPC_LANG_DIR/altivec.sinc" "$SINC_TMP/altivec_xenon.sinc" \
            "$PPC_LANG_DIR/ppc_common.sinc" "$SINC_TMP/ppc_common.sinc" \
-           "$EXT_SRC/data/languages/vmx128_tokens.sinc" <<'PY'
+           "$EXT_SRC/data/languages/vmx128_tokens.sinc" \
+           "$PPC_LANG_DIR/ppc_64.pspec" "$PKG_TMP/data/languages/ppc_64_xenon.pspec" <<'PY'
 import sys
-alt_src, alt_dst, com_src, com_dst, tok_src = sys.argv[1:6]
+alt_src, alt_dst, com_src, com_dst, tok_src, pspec_src, pspec_dst = sys.argv[1:8]
 lines = open(alt_src, "r", encoding="utf-8").readlines()
 cut = next((i for i, ln in enumerate(lines) if "# 2.07 additions" in ln), None)
 if cut is None:
@@ -138,6 +149,32 @@ if not inserted:
     raise RuntimeError("Could not find closing ';' of define token instr(32) in ppc_common.sinc")
 with open(com_dst, "w", encoding="utf-8", newline="\n") as f:
     f.writelines(out_lines)
+
+pspec_lines = open(pspec_src, "r", encoding="utf-8").readlines()
+rating_inserted = False
+vmx_inserted = False
+pspec_out = []
+idx = 0
+while idx < len(pspec_lines):
+    ln = pspec_lines[idx]
+    pspec_out.append(ln)
+    if not rating_inserted and 'key="assemblyRating:PowerPC:BE:64:default"' in ln:
+        pspec_out.append('    <property key="assemblyRating:PowerPC:BE:64:Xenon-32addr" value="PLATINUM"/>\n')
+        rating_inserted = True
+    elif not vmx_inserted and '<register name="vs63"' in ln:
+        if idx + 1 < len(pspec_lines) and pspec_lines[idx + 1].strip() == "":
+            idx += 1
+            pspec_out.append(pspec_lines[idx])
+        for reg_idx in range(32, 128):
+            pspec_out.append(f'        <register name="v{reg_idx}" group="VMX128" vector_lane_sizes="1,2,4"/>\n')
+        vmx_inserted = True
+    idx += 1
+if not rating_inserted:
+    raise RuntimeError("Could not find PowerPC:BE:64:default assemblyRating property in ppc_64.pspec")
+if not vmx_inserted:
+    raise RuntimeError("Could not find vs63 register entry in ppc_64.pspec")
+with open(pspec_dst, "w", encoding="utf-8", newline="\n") as f:
+    f.writelines(pspec_out)
 PY
 
 cp "$SINC_TMP"/*.sinc "$PKG_TMP/data/languages/"
@@ -170,10 +207,49 @@ if [[ ! -s "$PKG_TMP/data/languages/ppc_64_xenon_be.sla" ]]; then
   exit 1
 fi
 
-cp "$EXT_SRC/extension.properties" "$PKG_TMP/"
+APP_PROPS="$GHIDRA_HOME/Ghidra/application.properties"
+GHIDRA_VERSION=""
+if [[ -f "$APP_PROPS" ]]; then
+  GHIDRA_VERSION="$(grep -E '^application\.version=' "$APP_PROPS" | head -n 1 | cut -d= -f2- | tr -d '\r' || true)"
+fi
+BUILD_DATE_UTC="$(date -u +%Y-%m-%d)"
+
+python3 - "$EXT_SRC/extension.properties" "$PKG_TMP/extension.properties" "$GHIDRA_VERSION" "$BUILD_DATE_UTC" <<'PY'
+import sys
+src, dst, ver, dt = sys.argv[1:5]
+lines = open(src, "r", encoding="utf-8").readlines()
+out = []
+for ln in lines:
+    if ln.startswith("version=") and ver:
+        out.append(f"version={ver}\n")
+    elif ln.startswith("createdOn="):
+        out.append(f"createdOn={dt}\n")
+    else:
+        out.append(ln)
+with open(dst, "w", encoding="utf-8", newline="\n") as f:
+    f.writelines(out)
+PY
+
 cp "$EXT_SRC/Module.manifest" "$PKG_TMP/"
+cp "$REPO_ROOT/LICENSE" "$PKG_TMP/LICENSE"
+cp "$GHIDRA_HOME/LICENSE" "$PKG_TMP/LICENSE-APACHE-2.0.txt"
+cat > "$PKG_TMP/NOTICE" <<'EOF'
+GhidraXenon (from pdb-ghidra)
+Copyright (c) 2026, Brice Videau — licensed under the BSD 3-Clause License (see LICENSE).
+
+This packaged extension includes and derives from the PowerPC processor specification
+of Ghidra (https://github.com/NationalSecurityAgency/ghidra), developed by the
+National Security Agency and licensed under the Apache License, Version 2.0
+(see LICENSE-APACHE-2.0.txt).
+
+Files derived/modified from Ghidra's PowerPC processor module:
+- data/languages/ppc_common.sinc (VMX128 token fields injected into instr(32))
+- data/languages/altivec_xenon.sinc (trimmed to AltiVec 1.0 before Power ISA 2.07; 38 constructors superseded by vmx128.sinc)
+- data/languages/ppc_64_xenon.pspec (Xenon-32addr assemblyRating property and v32-v127 VMX128 register metadata added)
+- data/languages/ppc_64_xenon_be.sla (compiled SLEIGH binary built from the above and unmodified PowerPC .sinc includes)
+EOF
+
 cp "$EXT_SRC/data/languages/ppc_xenon.ldefs" "$PKG_TMP/data/languages/"
-cp "$EXT_SRC/data/languages/ppc_64_xenon.pspec" "$PKG_TMP/data/languages/"
 cp "$EXT_SRC/data/languages/ppc_64_32_xenon.cspec" "$PKG_TMP/data/languages/"
 
 if [[ "$NO_INSTALL" -eq 0 ]]; then
