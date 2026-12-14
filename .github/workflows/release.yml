@@ -54,10 +54,12 @@ jobs:
           if not zips:
               raise SystemExit(f"No .zip asset found for Ghidra release {tag}")
           asset = zips[0]
+          asset_name = asset["name"]
+          download_url = asset["browser_download_url"]
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"tag={tag}\n")
-              out.write(f"asset_name={asset[\"name\"]}\n")
-              out.write(f"download_url={asset[\"browser_download_url\"]}\n")
+              out.write(f"asset_name={asset_name}\n")
+              out.write(f"download_url={download_url}\n")
           '
 
       - name: Cache Ghidra distribution
