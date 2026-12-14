@@ -11,8 +11,8 @@ Two-stage Microsoft PDB -> Ghidra pipeline built on [`ruby-pdb`](https://github.
      - Two-pass `DataTypeManager` import with exact PDB layout population, inferred natural/SIMD/`__declspec(align(N))` alignment propagation, verified safe struct packing (hiding alignment padding without shifting offsets), deterministic `_anon_*` types (hybrid flattening of anonymous structs inside structs, explicit named types inside unions), big-endian/little-endian bitfields (`insertBitFieldAt`), flattened `*__vftable` inheritance, and optional header/source folder grouping (`/PDB/<file.ext>/<namespace>/...`, enabled by default for modern IPI PDBs and opt-in for older PDBs).
      - `SymbolTable` / `FunctionManager` import with `GhidraClass` hierarchy, `__thiscall` + varargs calling convention mapping, typed parameters, typed globals, and `MicrosoftDemangler`-demangled public symbols (including `??_C@_` string literals).
      - `SourceFileManager` import for C13 source file checksums and address-to-line entries (Ghidra 11.2+ / 12.x).
-3. **Headless Wrapper (`scripts/build_ghidra_project.sh`)**:
-   - Runs `pdb-export-ghidra` and Ghidra `analyzeHeadless` in one command.
+3. **Headless Wrappers (`scripts/pdb_to_gzf.sh`, `scripts/build_ghidra_project.sh`)**:
+   - `pdb_to_gzf.sh` runs `pdb-export-ghidra`, `analyzeHeadless`, and `ExportGzf.java` in one command to produce a standalone `.gzf` archive (or `build_ghidra_project.sh` to keep the `.gpr`/`.rep` project directory).
 4. **Xbox 360 Xenon / VMX128 Processor Module (`ghidra-xenon/`)**:
    - Adds the `PowerPC:BE:64:Xenon-32addr` language and Xbox 360 `.cspec` (`v2`–`v13` vector ABI, `r1+0x54` stack save area, non-volatile `v14`–`v127`) with full VMX128 disassembly & p-code lifting (`lvx128`/`stvx128`/`vpermwi128`/`vrlimi128`/`vmsum3fp128`/`dcbz128`, etc.).
 
@@ -29,19 +29,31 @@ Two-stage Microsoft PDB -> Ghidra pipeline built on [`ruby-pdb`](https://github.
 ### 0. (Optional, Xbox 360) Install `GhidraXenon`
 Download `GhidraXenon-ghidra-<version>.zip` from [GitHub Releases](https://github.com/Kerilk/pdb-ghidra/releases) and install it via **File -> Install Extensions...** in the Ghidra GUI (or unzip it into `$GHIDRA_HOME/Ghidra/Extensions/` for headless use).
 
-### 1. Export PDB IR
+### 1. Build a `.gzf` archive in one command
+```bash
+scripts/pdb_to_gzf.sh path/to/default.xex path/to/game.pdb path/to/default.xex.gzf --xenon
+```
+Optional flags: `--xenon`, `--analyze`, `--no-lines`, `--no-flatten`, `--group-by-file`, `--no-group-by-file`, `--ir-out PATH`. Set `GHIDRA_HOME` (default `~/tools/ghidra`) and `JAVA_HOME` (JDK 25, default `~/tools/jdk-25` if present) as needed.
+
+To keep the persistent Ghidra project directory (`.gpr`/`.rep`) as well, use `scripts/build_ghidra_project.sh`:
+```bash
+scripts/build_ghidra_project.sh path/to/default.xex path/to/game.pdb ./projects my_proj --xenon --gzf-out path/to/default.xex.gzf
+```
+
+### 2. Manual / Ghidra GUI workflow
+Export the PDB IR JSON and import it manually in Ghidra:
 ```bash
 exporter/bin/pdb-export-ghidra path/to/game.pdb -o game.pdb-ir.json
 ```
+Then add `ghidra/` to Script Manager's script directories (`Script Directories`), open your loaded program (run `SwitchToXenon.java` first for Xbox 360), run `ImportPdbIr.java`, and select `game.pdb-ir.json` (or run `ExportGzf.java` / **File -> Export Program...** to save a `.gzf`).
 
-### 2. Import in Ghidra GUI
-- Add `ghidra/` to Script Manager's script directories (`Script Directories`), open your loaded program (optionally run `SwitchToXenon.java` first for Xbox 360), run `ImportPdbIr.java`, and select `game.pdb-ir.json` (pass `--group-by-file` / `--no-group-by-file` when invoking headlessly to override auto folder grouping).
+## Building `GhidraXenon` from Source
 
-### 3. Build a Ghidra project headlessly
+Prebuilt `GhidraXenon-ghidra-<version>.zip` archives are attached to [GitHub Releases](https://github.com/Kerilk/pdb-ghidra/releases), so most users do not need to build the extension. Contributors or users targeting a different Ghidra version can compile it locally against `$GHIDRA_HOME` (requiring `python3`):
 ```bash
-scripts/build_ghidra_project.sh path/to/default.xex path/to/game.pdb ./projects my_proj --xenon
+scripts/build_xenon_extension.sh --zip ./GhidraXenon.zip
 ```
-Optional flags: `--xenon`, `--analyze`, `--no-lines`, `--no-flatten`, `--group-by-file`, `--no-group-by-file`, `--ir-out PATH`.
+This derives `ppc_64_xenon.pspec`, compiles `ppc_64_xenon_be.sla` against your installed Ghidra `PowerPC` `.sinc` definitions, installs `GhidraXenon` into `$GHIDRA_HOME/Ghidra/Extensions/GhidraXenon`, and writes an installable `GhidraXenon.zip`.
 
 ## Notes / Future Work
 

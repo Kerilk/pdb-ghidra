@@ -16,6 +16,7 @@ Options:
   --group-by-file     Place types in folders named after their defining header/source file (including extension)
   --no-group-by-file  Disable file-based folders even on modern IPI PDBs
   --ir-out PATH       Keep exported IR JSON at PATH instead of a temporary file
+  --gzf-out PATH      Export the imported program as a Ghidra Zip File (.gzf) at PATH
   -h, --help          Show this help
 
 Environment:
@@ -41,6 +42,7 @@ NO_LINES=0
 NO_FLATTEN=0
 GROUP_BY_FILE=""
 IR_OUT=""
+GZF_OUT=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -51,6 +53,7 @@ while [[ $# -gt 0 ]]; do
     --group-by-file)    GROUP_BY_FILE="--group-by-file"; shift ;;
     --no-group-by-file) GROUP_BY_FILE="--no-group-by-file"; shift ;;
     --ir-out)           IR_OUT="$2"; shift 2 ;;
+    --gzf-out)          GZF_OUT="$2"; shift 2 ;;
     -h|--help)          usage; exit 0 ;;
     *)                  echo "Unknown option: $1" >&2; exit 1 ;;
   esac
@@ -115,3 +118,17 @@ if [[ "$ANALYZE" -eq 0 ]]; then
 fi
 
 "$ANALYZE_HEADLESS" "${HEADLESS_ARGS[@]}"
+
+if [[ -n "$GZF_OUT" ]]; then
+  if [[ "$GZF_OUT" == /* ]]; then
+    GZF_ABS="$GZF_OUT"
+  else
+    GZF_ABS="$(pwd)/$GZF_OUT"
+  fi
+  PROG_NAME="$(basename "$BINARY_PATH")"
+  "$ANALYZE_HEADLESS" "$PROJECT_DIR" "$PROJECT_NAME" \
+    -process "$PROG_NAME" \
+    -noanalysis \
+    -scriptPath "$REPO_ROOT/ghidra" \
+    -postScript ExportGzf.java "$GZF_ABS"
+fi
