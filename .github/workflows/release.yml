@@ -1,0 +1,158 @@
+name: Release GhidraXenon Extension
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      ghidra_tag:
+        description: "Ghidra release tag (e.g. Ghidra_12.2_build); leave empty for latest"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-xenon-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Resolve Ghidra release
+        id: ghidra
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHIDRA_TAG: ${{ inputs.ghidra_tag }}
+        run: |
+          if [[ -n "$GHIDRA_TAG" ]]; then
+            URL="https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/tags/${GHIDRA_TAG}"
+          else
+            URL="https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest"
+          fi
+          curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "$URL" | python3 -c '
+          import json, os, sys
+          rel = json.load(sys.stdin)
+          tag = rel["tag_name"]
+          zips = [a for a in rel.get("assets", []) if a["name"].endswith(".zip")]
+          if not zips:
+              raise SystemExit(f"No .zip asset found for Ghidra release {tag}")
+          asset = zips[0]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"asset_name={asset[\"name\"]}\n")
+              out.write(f"download_url={asset[\"browser_download_url\"]}\n")
+          '
+
+      - name: Cache Ghidra distribution
+        id: cache-ghidra
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ghidra-dist
+          key: ghidra-dist-${{ steps.ghidra.outputs.tag }}
+
+      - name: Download and unpack Ghidra
+        id: unpack-ghidra
+        env:
+          DOWNLOAD_URL: ${{ steps.ghidra.outputs.download_url }}
+          ASSET_NAME: ${{ steps.ghidra.outputs.asset_name }}
+        run: |
+          CACHE_DIR="$HOME/.cache/ghidra-dist"
+          mkdir -p "$CACHE_DIR"
+          GHIDRA_DIR="$(find "$CACHE_DIR" -maxdepth 1 -mindepth 1 -type d -name 'ghidra_*' | head -n 1 || true)"
+          if [[ -z "$GHIDRA_DIR" ]]; then
+            ZIP_PATH="$CACHE_DIR/$ASSET_NAME"
+            curl -fsSL -L -o "$ZIP_PATH" "$DOWNLOAD_URL"
+            unzip -q "$ZIP_PATH" -d "$CACHE_DIR"
+            rm -f "$ZIP_PATH"
+            GHIDRA_DIR="$(find "$CACHE_DIR" -maxdepth 1 -mindepth 1 -type d -name 'ghidra_*' | head -n 1 || true)"
+          fi
+          if [[ -z "$GHIDRA_DIR" || ! -f "$GHIDRA_DIR/Ghidra/application.properties" ]]; then
+            echo "Failed to locate unpacked Ghidra directory under $CACHE_DIR" >&2
+            exit 1
+          fi
+          GHIDRA_VERSION="$(grep -E '^application\.version=' "$GHIDRA_DIR/Ghidra/application.properties" | head -n 1 | cut -d= -f2- | tr -d '\r')"
+          if [[ -z "$GHIDRA_VERSION" ]]; then
+            echo "Failed to read application.version from $GHIDRA_DIR/Ghidra/application.properties" >&2
+            exit 1
+          fi
+          {
+            echo "ghidra_home=$GHIDRA_DIR"
+            echo "ghidra_version=$GHIDRA_VERSION"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build GhidraXenon extension zip
+        env:
+          GHIDRA_HOME: ${{ steps.unpack-ghidra.outputs.ghidra_home }}
+          GHIDRA_VERSION: ${{ steps.unpack-ghidra.outputs.ghidra_version }}
+        run: |
+          mkdir -p dist
+          scripts/build_xenon_extension.sh \
+            --no-install \
+            --zip "dist/GhidraXenon-ghidra-${GHIDRA_VERSION}.zip"
+
+      - name: Verify packaged extension
+        env:
+          ZIP_PATH: dist/GhidraXenon-ghidra-${{ steps.unpack-ghidra.outputs.ghidra_version }}.zip
+          EXPECTED_VERSION: ${{ steps.unpack-ghidra.outputs.ghidra_version }}
+        run: |
+          python3 - "$ZIP_PATH" "$EXPECTED_VERSION" <<'PY'
+          import sys, zipfile
+
+          zip_path, expected_ver = sys.argv[1], sys.argv[2]
+          required_dirs = [
+              "GhidraXenon/",
+              "GhidraXenon/data/",
+              "GhidraXenon/data/languages/",
+          ]
+          required_nonempty_files = [
+              "GhidraXenon/extension.properties",
+              "GhidraXenon/LICENSE",
+              "GhidraXenon/LICENSE-APACHE-2.0.txt",
+              "GhidraXenon/NOTICE",
+              "GhidraXenon/data/languages/ppc_64_xenon_be.sla",
+              "GhidraXenon/data/languages/ppc_64_xenon.pspec",
+              "GhidraXenon/data/languages/ppc_64_32_xenon.cspec",
+              "GhidraXenon/data/languages/ppc_xenon.ldefs",
+          ]
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              infos = {zi.filename: zi for zi in zf.infolist()}
+              for d in required_dirs:
+                  if d not in infos or not infos[d].is_dir():
+                      raise SystemExit(f"Missing directory entry: {d}")
+              if "GhidraXenon/Module.manifest" not in infos:
+                  raise SystemExit("Missing GhidraXenon/Module.manifest")
+              for f in required_nonempty_files:
+                  if f not in infos or infos[f].file_size <= 0:
+                      raise SystemExit(f"Missing or empty file: {f}")
+              props = zf.read("GhidraXenon/extension.properties").decode("utf-8")
+              if f"version={expected_ver}" not in props.splitlines():
+                  raise SystemExit(f"extension.properties missing version={expected_ver}:\n{props}")
+          print(f"Verified {zip_path} ({len(infos)} entries)")
+          PY
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GhidraXenon-ghidra-${{ steps.unpack-ghidra.outputs.ghidra_version }}
+          path: dist/GhidraXenon-ghidra-${{ steps.unpack-ghidra.outputs.ghidra_version }}.zip
+
+      - name: Attach artifact to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+          ZIP_PATH: dist/GhidraXenon-ghidra-${{ steps.unpack-ghidra.outputs.ghidra_version }}.zip
+        run: |
+          gh release upload "$TAG_NAME" "$ZIP_PATH" --clobber

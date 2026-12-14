@@ -27,10 +27,11 @@ Two-stage Microsoft PDB -> Ghidra pipeline built on [`ruby-pdb`](https://github.
 ## Usage
 
 ### 0. (Optional, Xbox 360) Build & Install `GhidraXenon`
+Prebuilt `GhidraXenon-ghidra-<version>.zip` archives are attached automatically to GitHub Releases for Ghidra GUI installation (`File -> Install Extensions...`), or you can build locally against your installed Ghidra:
 ```bash
 scripts/build_xenon_extension.sh --zip ./GhidraXenon.zip
 ```
-This compiles `ppc_64_xenon_be.sla` against your installed Ghidra `PowerPC` `.sinc` files, installs `GhidraXenon` into `$GHIDRA_HOME/Ghidra/Extensions/GhidraXenon`, and writes an installable `GhidraXenon.zip` (for Ghidra GUI: `File -> Install Extensions...`).
+This derives `ppc_64_xenon.pspec`, compiles `ppc_64_xenon_be.sla` against your installed Ghidra `PowerPC` `.sinc` files, installs `GhidraXenon` into `$GHIDRA_HOME/Ghidra/Extensions/GhidraXenon`, and writes an installable `GhidraXenon.zip` (for Ghidra GUI: `File -> Install Extensions...`).
 
 ### 1. Export PDB IR
 ```bash
@@ -50,3 +51,8 @@ Optional flags: `--xenon`, `--analyze`, `--no-lines`, `--no-flatten`, `--group-b
 
 - **Compiland provenance (`S_OBJNAME` / `S_COMPILE2`)**: Not yet surfaced in Ghidra (e.g., grouping or tagging functions by `.obj` / `.lib` origin such as game code vs. CRT/SDK libraries); tracked for a future design decision.
 - **Modern-PDB-only symbol records**: `S_LOCAL` + `S_DEFRANGE_*` variable location ranges, `S_INLINESITE` / `S_INLINESITE2` inline call sites, and `S_GTHREAD32` / `S_LTHREAD32` TLS globals are not yet imported.
+
+## License & Attribution
+
+- `pdb-ghidra` (including all original Xbox 360 Xenon / VMX128 definitions) is licensed under the BSD 3-Clause License (`LICENSE`).
+- The packaged `GhidraXenon` extension builds against and redistributes derived/modified files from Ghidra's PowerPC processor module (National Security Agency, Apache License 2.0); `LICENSE-APACHE-2.0.txt` and `NOTICE` are bundled in the extension archive.
