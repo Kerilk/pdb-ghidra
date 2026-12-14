@@ -26,12 +26,8 @@ Two-stage Microsoft PDB -> Ghidra pipeline built on [`ruby-pdb`](https://github.
 
 ## Usage
 
-### 0. (Optional, Xbox 360) Build & Install `GhidraXenon`
-Prebuilt `GhidraXenon-ghidra-<version>.zip` archives are attached automatically to GitHub Releases for Ghidra GUI installation (`File -> Install Extensions...`), or you can build locally against your installed Ghidra:
-```bash
-scripts/build_xenon_extension.sh --zip ./GhidraXenon.zip
-```
-This derives `ppc_64_xenon.pspec`, compiles `ppc_64_xenon_be.sla` against your installed Ghidra `PowerPC` `.sinc` files, installs `GhidraXenon` into `$GHIDRA_HOME/Ghidra/Extensions/GhidraXenon`, and writes an installable `GhidraXenon.zip` (for Ghidra GUI: `File -> Install Extensions...`).
+### 0. (Optional, Xbox 360) Install `GhidraXenon`
+Download `GhidraXenon-ghidra-<version>.zip` from [GitHub Releases](https://github.com/Kerilk/pdb-ghidra/releases) and install it via **File -> Install Extensions...** in the Ghidra GUI (or unzip it into `$GHIDRA_HOME/Ghidra/Extensions/` for headless use).
 
 ### 1. Export PDB IR
 ```bash
