@@ -970,6 +970,23 @@ public final class SymbolImporter {
             return;
         }
 
+        if (!blk.isExecute() && g.vftable_class_id != null) {
+            Structure vft = types.getVftable(g.vftable_class_id);
+            int vlen = vft != null ? vft.getLength() : 0;
+            if (vlen > 0) {
+                Address end = addr.add(vlen - 1);
+                if (end.compareTo(blk.getEnd()) <= 0 && DataUtilities.isUndefinedRange(program, addr, end)) {
+                    try {
+                        DataUtilities.createData(program, addr, vft, vlen, ClearDataMode.CLEAR_ALL_CONFLICT_DATA);
+                        vftablesTyped++;
+                        globalsTyped++;
+                        return;
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+
         if (!blk.isExecute() && g.type_id != null && g.type_id != 0) {
             DataType dt = types.resolve(g.type_id);
             int len = dt != null ? dt.getLength() : 0;

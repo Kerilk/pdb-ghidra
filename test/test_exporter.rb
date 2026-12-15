@@ -1085,4 +1085,98 @@ class TestExporter < Minitest::Test
       assert_equal ["Actor::Tick"], parsed["inlinees"]
     end
   end
+
+  FakeLineObj = Struct.new(:offset, :start_line)
+
+  def test_s_gdata32_vftable_typing_and_icf_line_dedup
+    fl_cls  = 0x4001
+    cls_ti  = 0x4002
+    mfn_ti  = 0x4003
+    args_ti = 0x4004
+    vts_ti  = 0x4005
+
+    vft_tab = PDB::CodeView::FieldList::VFuncTab.new
+    vmethod = PDB::CodeView::FieldList::OneMethod.new
+    vattr = PDB::CodeView::FieldAttributes.new
+    vattr.method_kind = :intro_virt
+    vmethod.attributes = vattr
+    vmethod.method_type = mfn_ti
+    vmethod.vtable_offset = 0
+    vmethod.name = "Draw"
+
+    tpi_map = {
+      cls_ti  => FakeTypeRec.new(cls_ti, :class, FakeClassPayload.new(2, FakeTypeProps.new(false, false), fl_cls, vts_ti, FakeNumeric.new(8), "Engine::Renderable", nil)),
+      mfn_ti  => FakeTypeRec.new(mfn_ti, :procedure, FakeProcPayload.new(0x03, :near_c, args_ti)),
+      args_ti => FakeTypeRec.new(args_ti, :arglist, FakeArgList.new([0x74]))
+    }
+    tpi = Object.new
+    tpi.define_singleton_method(:records) { tpi_map.values }
+    tpi.define_singleton_method(:[]) { |id| tpi_map[id] }
+
+    vft_prim = PDB::CodeView::SymbolPayloads::Data32.new
+    vft_prim.name = "Engine::Renderable::`vftable'"
+    vft_prim.segment = 1
+    vft_prim.offset = 0x500
+    vft_prim.type_index = 0x74
+
+    vft_sec = PDB::CodeView::SymbolPayloads::Data32.new
+    vft_sec.name = "Engine::Renderable::`vftable'{for `Engine::Base'}"
+    vft_sec.segment = 1
+    vft_sec.offset = 0x520
+    vft_sec.type_index = 0x74
+
+    checksums = Object.new
+    checksums.define_singleton_method(:at_offset) { |off| off == 0 ? FakeChecksum.new(10, :none, nil) : nil }
+    names = Object.new
+    names.define_singleton_method(:string_at) { |off| off == 10 ? "render.cpp" : nil }
+
+    frags = [
+      FakeLineFrag.new(
+        FakeFragHeader.new(1, 0x200, 16),
+        [FakeBlock.new(FakeBlockHeader.new(0), [FakeLineObj.new(0, 10), FakeLineObj.new(4, 11)])]
+      ),
+      FakeLineFrag.new(
+        FakeFragHeader.new(1, 0x200, 16),
+        [FakeBlock.new(FakeBlockHeader.new(0), [FakeLineObj.new(0, 999)])]
+      )
+    ]
+
+    mod = Object.new
+    mod.define_singleton_method(:symbols) do
+      [
+        FakeSymRec.new(:s_gdata32, vft_prim),
+        FakeSymRec.new(:s_gdata32, vft_sec)
+      ]
+    end
+    mod.define_singleton_method(:file_checksums) { checksums }
+    mod.define_singleton_method(:line_fragments) { frags }
+
+    fake_pdb = Object.new
+    fake_pdb.define_singleton_method(:resolver) { FakeResolver.new(tpi_map, { fl_cls => [vft_tab, vmethod] }) }
+    fake_pdb.define_singleton_method(:tpi_stream) { tpi }
+    fake_pdb.define_singleton_method(:dbi_stream) { FakeDbiStream.new(FakeDbiHeader.new(:amd64)) }
+    fake_pdb.define_singleton_method(:info_stream) { FakeInfoStream.new(FakeInfoHeader.new(FakeGuid.new("0000"), 1)) }
+    fake_pdb.define_singleton_method(:symbol_records) { FakeSymStream.new([], []) }
+    fake_pdb.define_singleton_method(:load_all_modules!) { { 0 => mod } }
+    fake_pdb.define_singleton_method(:names) { names }
+    fake_pdb.define_singleton_method(:omap_from_src) { nil }
+
+    exporter = PdbGhidra::Exporter.new(fake_pdb)
+    ir, stats = exporter.build_ir
+    assert_equal 2, stats[:line_entries]
+    assert_equal [[0x10200, 4, 0, 10], [0x10204, 12, 0, 11]], ir[:line_entries]
+
+    prim_g = ir[:globals].find { |g| g[:name] == "Engine::Renderable::`vftable'" }
+    sec_g  = ir[:globals].find { |g| g[:name].include?("{for") }
+    assert_equal cls_ti, prim_g[:vftable_class_id]
+    assert_nil sec_g[:vftable_class_id]
+
+    Dir.mktmpdir do |dir|
+      out_json = File.join(dir, "out.json")
+      stream_stats = exporter.export_to_file(out_json)
+      assert_equal 2, stream_stats[:line_entries]
+      parsed = JSON.parse(File.read(out_json))
+      assert_equal [[0x10200, 4, 0, 10], [0x10204, 12, 0, 11]], parsed["line_entries"]
+    end
+  end
 end

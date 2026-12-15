@@ -214,7 +214,8 @@ module PdbGhidra
         unless has_ipi_type_sources
           type_source_count = attach_type_sources(exported_types, c13_type_sources)
         end
-        globals = collect_globals(mod_globals, canon, fast_rva_ctx)
+        vftable_class_map = build_vftable_class_map_from_meta(vft_meta_by_id)
+        globals = collect_globals(mod_globals, canon, fast_rva_ctx, vftable_class_map)
         constants = collect_constants(mod_constants, canon)
 
         covered_rvas = Set.new
@@ -222,7 +223,6 @@ module PdbGhidra
         thunks.each { |t| covered_rvas << t[:rva] }
         globals.each { |g| covered_rvas << g[:rva] if g[:rva]&.positive? }
 
-        vftable_class_map = build_vftable_class_map_from_meta(vft_meta_by_id)
         publics = collect_publics(covered_rvas, vftable_class_map, fast_rva_ctx)
 
         unless trailing_prim_types.empty?
@@ -1010,7 +1010,7 @@ module PdbGhidra
       result
     end
 
-    def collect_globals(mod_globals, canon, fast_rva_ctx = nil)
+    def collect_globals(mod_globals, canon, fast_rva_ctx = nil, vftable_class_map = nil)
       by_key = {}
       ingest = lambda do |sym, scope|
         if sym.is_a?(Hash)
@@ -1052,7 +1052,7 @@ module PdbGhidra
           return if by_key.key?(key)
 
           ns, short = self.class.split_cpp_name(p_name)
-          by_key[key] = {
+          entry = {
             rva:        rva,
             name:       p_name,
             short_name: short,
@@ -1060,6 +1060,12 @@ module PdbGhidra
             scope:      scope,
             type_id:    canon.call(p_ti)
           }
+          if vftable_class_map
+            cls_name = vftable_class_name_for_symbol(p_name)
+            vft_cid = cls_name ? vftable_class_map[cls_name] : nil
+            entry[:vftable_class_id] = vft_cid if vft_cid
+          end
+          by_key[key] = entry
         end
       end
 
@@ -1089,6 +1095,14 @@ module PdbGhidra
       end
 
       by_key.values.sort_by { |g| [g[:rva], g[:tls_offset] || 0, g[:name]] }
+    end
+
+    def vftable_class_name_for_symbol(name)
+      if name.end_with?("::`vftable'")
+        name.byteslice(0, name.bytesize - 11)
+      elsif name =~ /\A\?\?_7([^@]+(?:@[^@]+)*)@@6B@\z/
+        Regexp.last_match(1).split("@").reverse.join("::")
+      end
     end
 
     def build_vftable_class_map_from_meta(meta_by_id)
@@ -1163,11 +1177,9 @@ module PdbGhidra
           is_code:     p.code?,
           is_function: p.function?
         }
-        if name =~ /\A\?\?_7([^@]+(?:@[^@]+)*)@@6B@\z/
-          cls_name = Regexp.last_match(1).split("@").reverse.join("::")
-          vft_cid = vftable_class_map[cls_name]
-          entry[:vftable_class_id] = vft_cid if vft_cid
-        end
+        cls_name = vftable_class_name_for_symbol(name)
+        vft_cid = cls_name ? vftable_class_map[cls_name] : nil
+        entry[:vftable_class_id] = vft_cid if vft_cid
         result << entry
       end
       result.sort_by { |pub| pub[:rva] }
@@ -1248,6 +1260,7 @@ module PdbGhidra
         source_files:         [],
         file_id_by_key:       {},
         line_entries:         lines_io ? nil : [],
+        seen_line_pages:      {},
         line_count:           0,
         lines_io:             lines_io,
         class_file_counts:    collect_type_sources ? Hash.new { |h, k| h[k] = Hash.new(0) } : nil,
@@ -1367,8 +1380,7 @@ module PdbGhidra
         names = state[:names]
         source_files = state[:source_files]
         file_id_by_key = state[:file_id_by_key]
-        lines_io = state[:lines_io]
-        line_entries = state[:line_entries]
+        seen_line_pages = state[:seen_line_pages]
         has_omap = ctx[:has_omap]
 
         line_subsections.each do |d, d_end|
@@ -1414,18 +1426,12 @@ module PdbGhidra
                 start_line = flags_u32 & 0x00FF_FFFF
                 raw_line_rva = frag_raw_rva + ln_off
                 rva = omap_mode == :const ? (raw_line_rva + omap_delta) : fast_translate_raw_rva(raw_line_rva, ctx)
-                if rva && rva.positive?
+                if rva && rva.positive? && mark_seen_line_rva(rva, seen_line_pages)
                   next_off = (i + 1 < cnt) ? raw.unpack1("V", offset: lpos + 8) : frag_len
                   len = next_off - ln_off
                   len = 4 if len <= 0
                   len = 0x1000 if len > 0x1000
-                  if lines_io
-                    lines_io.write(",") if state[:line_count].positive?
-                    lines_io.write("[#{rva},#{len},#{fid},#{start_line}]")
-                  else
-                    line_entries << [rva, len, fid, start_line]
-                  end
-                  state[:line_count] += 1
+                  emit_line_entry(rva, len, fid, start_line, state)
                 end
                 i += 1
               end
@@ -2864,10 +2870,9 @@ module PdbGhidra
     def collect_module_lines_obj(mod, checksums, state)
       names = state[:names]
       has_omap = state[:fast_rva_ctx][:has_omap]
-      lines_io = state[:lines_io]
-      line_entries = state[:line_entries]
       source_files = state[:source_files]
       file_id_by_key = state[:file_id_by_key]
+      seen_line_pages = state[:seen_line_pages]
 
       mod.line_fragments.each do |frag|
         frag_seg = frag.header.reloc_segment
@@ -2889,22 +2894,39 @@ module PdbGhidra
                   else
                     frag_rva + ln.offset
                   end
-            next unless rva && rva.positive?
+            next unless rva && rva.positive? && mark_seen_line_rva(rva, seen_line_pages)
 
             next_off = idx + 1 < lines.size ? lines[idx + 1].offset : frag_len
             len = next_off - ln.offset
             len = 4 if len <= 0
             len = 0x1000 if len > 0x1000
-            if lines_io
-              lines_io.write(",") if state[:line_count].positive?
-              lines_io.write("[#{rva},#{len},#{fid},#{ln.start_line}]")
-            else
-              line_entries << [rva, len, fid, ln.start_line]
-            end
-            state[:line_count] += 1
+            emit_line_entry(rva, len, fid, ln.start_line, state)
           end
         end
       end
+    end
+
+    def mark_seen_line_rva(rva, seen_pages)
+      page_idx = rva >> 16
+      page = (seen_pages[page_idx] ||= ("\0".b * 8192))
+      low = rva & 0xFFFF
+      byte_idx = low >> 3
+      mask = 1 << (low & 7)
+      b = page.getbyte(byte_idx)
+      return false unless (b & mask).zero?
+
+      page.setbyte(byte_idx, b | mask)
+      true
+    end
+
+    def emit_line_entry(rva, len, fid, start_line, state)
+      if (io = state[:lines_io])
+        io.write(",") if state[:line_count].positive?
+        io.write("[#{rva},#{len},#{fid},#{start_line}]")
+      else
+        state[:line_entries] << [rva, len, fid, start_line]
+      end
+      state[:line_count] += 1
     end
 
     def resolve_inlinee_name(inlinee_id, ipi, canonical_map, cache)
