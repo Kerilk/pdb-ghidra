@@ -12,20 +12,25 @@ import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.data.ArrayDataType;
 import ghidra.program.model.data.Composite;
 import ghidra.program.model.data.DataType;
+import ghidra.program.model.data.DataTypeManager;
 import ghidra.program.model.data.DataUtilities;
 import ghidra.program.model.data.DataUtilities.ClearDataMode;
 import ghidra.program.model.data.DoubleDataType;
 import ghidra.program.model.data.FloatDataType;
 import ghidra.program.model.data.FunctionDefinition;
+import ghidra.program.model.data.FunctionDefinitionDataType;
 import ghidra.program.model.data.ParameterDefinition;
+import ghidra.program.model.data.ParameterDefinitionImpl;
 import ghidra.program.model.data.Pointer;
 import ghidra.program.model.data.PointerDataType;
 import ghidra.program.model.data.Structure;
+import ghidra.program.model.data.Undefined;
 import ghidra.program.model.data.VoidDataType;
 import ghidra.program.model.lang.Register;
 import ghidra.program.model.listing.Bookmark;
 import ghidra.program.model.listing.BookmarkManager;
 import ghidra.program.model.listing.BookmarkType;
+import ghidra.program.model.listing.CommentType;
 import ghidra.program.model.listing.FlowOverride;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Function.FunctionUpdateType;
@@ -42,6 +47,7 @@ import ghidra.program.model.listing.ReturnParameterImpl;
 import ghidra.program.model.listing.Variable;
 import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryBlock;
+import ghidra.program.model.pcode.HighFunctionDBUtil;
 import ghidra.program.model.symbol.Namespace;
 import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.SourceType;
@@ -71,8 +77,15 @@ public final class SymbolImporter {
     private final Map<String, Namespace> nsCache = new HashMap<>();
     private final Set<String> classScopedPaths = new HashSet<>();
     private final Set<Long> occupiedFunctionStarts = new HashSet<>();
+    private final Set<Long> overriddenCallSites = new HashSet<>();
     private final MicrosoftDemangler demangler;
     private final MicrosoftDemanglerOptions demanglerOpts;
+    private final int pointerSize;
+    private final boolean isAmd64;
+    private final boolean isX86;
+    private final boolean isPowerPc;
+    private Address peTlsTemplateStart;
+    private boolean peTlsTemplateResolved;
 
     public int functionsCreated;
     public int functionsUpdated;
@@ -86,12 +99,14 @@ public final class SymbolImporter {
     public int functionsNoReturn;
     public int functionsFrameAnnotated;
     public int localsImported;
+    public int regLocalsImported;
     public int localsSkipped;
     public int labelsImported;
     public int thunksImported;
     public int thunksSkipped;
     public int globalsLabeled;
     public int globalsTyped;
+    public int tlsGlobalsImported;
     public int globalsSkipped;
     public int publicsLabeled;
     public int publicsDemangled;
@@ -99,6 +114,11 @@ public final class SymbolImporter {
     public int publicConstantsTyped;
     public int publicsSkipped;
     public int vftablesTyped;
+    public int callSitesApplied;
+    public int callSitesSkipped;
+    public int heapAllocSitesAnnotated;
+    public int heapAllocSitesOverridden;
+    public int inlineSitesAnnotated;
     public int saveRestSplit;
     public int importStubsThunked;
     public int importStubsTyped;
@@ -120,6 +140,15 @@ public final class SymbolImporter {
         this.demanglerOpts.setApplySignature(false);
         this.demanglerOpts.setDoDisassembly(false);
         this.demanglerOpts.setApplyCallingConvention(false);
+        String machine = (ir.metadata != null && ir.metadata.machine != null)
+                ? ir.metadata.machine.toLowerCase(Locale.ROOT)
+                : "";
+        this.isPowerPc = machine.startsWith("powerpc");
+        this.isAmd64 = "amd64".equals(machine);
+        this.isX86 = "x86".equals(machine);
+        this.pointerSize = (ir.metadata != null && ir.metadata.pointer_size > 0)
+                ? ir.metadata.pointer_size
+                : program.getDefaultPointerSize();
     }
 
     public void importAll(TaskMonitor monitor) throws Exception {
@@ -140,12 +169,50 @@ public final class SymbolImporter {
         monitor.setMessage("PDB IR: Importing fallback public symbols...");
         importPublics(monitor);
 
-        monitor.setMessage("PDB IR: Splitting multi-entry save/restore helpers...");
-        splitSaveRestHelpers(monitor);
+        if (ir.call_sites != null && !ir.call_sites.isEmpty()) {
+            monitor.setMessage("PDB IR: Applying indirect call-site signatures...");
+            for (long[] row : ir.call_sites) {
+                monitor.checkCancelled();
+                if (row != null && row.length >= 2) {
+                    importCallSite(row[0], (int) row[1]);
+                }
+            }
+        }
 
-        boolean isPowerPc = ir.metadata != null && ir.metadata.machine != null
-                && ir.metadata.machine.toLowerCase(Locale.ROOT).startsWith("powerpc");
+        if (ir.heap_alloc_sites != null && !ir.heap_alloc_sites.isEmpty()) {
+            monitor.setMessage("PDB IR: Applying heap allocation annotations...");
+            for (long[] row : ir.heap_alloc_sites) {
+                monitor.checkCancelled();
+                if (row != null && row.length >= 3) {
+                    importHeapAllocSite(row[0], (int) row[1], (int) row[2]);
+                }
+            }
+        }
+
+        if (ir.inline_sites != null && !ir.inline_sites.isEmpty()) {
+            monitor.setMessage("PDB IR: Annotating inlined call sites...");
+            SourceMapImporter tmpSource = new SourceMapImporter(program, ir);
+            if (ir.source_files != null) {
+                for (IrModel.SourceFileEntry sfe : ir.source_files) {
+                    tmpSource.registerSourceFile(sfe);
+                }
+            }
+            for (long[] row : ir.inline_sites) {
+                monitor.checkCancelled();
+                if (row != null && row.length >= 5) {
+                    importInlineSite(row[0], row[1], (int) row[2], (int) row[3], (int) row[4], ir.inlinees, tmpSource);
+                }
+            }
+        }
+
+        finishPostPasses(monitor);
+    }
+
+    public void finishPostPasses(TaskMonitor monitor) throws Exception {
         if (isPowerPc) {
+            monitor.setMessage("PDB IR: Splitting multi-entry save/restore helpers...");
+            splitSaveRestHelpers(monitor);
+
             monitor.setMessage("PDB IR: Applying Xbox 360 import stub thunks and signatures...");
             XenonImportSignatures.Result stubRes = XenonImportSignatures.apply(program, types, monitor);
             importStubsThunked = stubRes.stubsThunked();
@@ -158,20 +225,20 @@ public final class SymbolImporter {
         monitor.setMessage("PDB IR: Disassembling undecoded function entries...");
         disassembleUndecodedFunctions(monitor);
 
-        monitor.setMessage("PDB IR: Cleaning stale NoReturn fallthrough bookmarks...");
-        cleanupNoReturnFallthroughBookmarks(monitor);
-
         if (isPowerPc) {
+            monitor.setMessage("PDB IR: Cleaning stale NoReturn fallthrough bookmarks...");
+            cleanupNoReturnFallthroughBookmarks(monitor);
+
             monitor.setMessage("PDB IR: Marking PowerPC tail-call branches...");
             markTailCalls(monitor);
         }
     }
 
-    private void indexClassNamespaces() {
-        if (ir.types == null) {
+    public void indexTypeNamespaces(List<IrModel.TypeDef> typesList) {
+        if (typesList == null) {
             return;
         }
-        for (IrModel.TypeDef td : ir.types) {
+        for (IrModel.TypeDef td : typesList) {
             if (TypeImporter.isStructKind(td.kind)) {
                 if (td.short_name == null || td.short_name.isEmpty() || td.anonymous) {
                     continue;
@@ -186,22 +253,30 @@ public final class SymbolImporter {
                 classScopedPaths.add(sb.toString());
             }
         }
+    }
+
+    private void registerMethodNamespaceIfThis(IrModel.FunctionEntry fn) {
+        if (fn != null && fn.type_id != null && fn.namespace != null && !fn.namespace.isEmpty()) {
+            DataType dt = types.resolve(fn.type_id);
+            if (dt instanceof FunctionDefinition fdef) {
+                ParameterDefinition[] args = fdef.getArguments();
+                if (args.length > 0 && "this".equals(args[0].getName())) {
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < fn.namespace.size(); i++) {
+                        if (i > 0) sb.append("::");
+                        sb.append(sanitizeSymbolName(fn.namespace.get(i), "_ns"));
+                    }
+                    classScopedPaths.add(sb.toString());
+                }
+            }
+        }
+    }
+
+    private void indexClassNamespaces() {
+        indexTypeNamespaces(ir.types);
         if (ir.functions != null) {
             for (IrModel.FunctionEntry fn : ir.functions) {
-                if (fn.type_id != null && fn.namespace != null && !fn.namespace.isEmpty()) {
-                    DataType dt = types.resolve(fn.type_id);
-                    if (dt instanceof FunctionDefinition fdef) {
-                        ParameterDefinition[] args = fdef.getArguments();
-                        if (args.length > 0 && "this".equals(args[0].getName())) {
-                            StringBuilder sb = new StringBuilder();
-                            for (int i = 0; i < fn.namespace.size(); i++) {
-                                if (i > 0) sb.append("::");
-                                sb.append(sanitizeSymbolName(fn.namespace.get(i), "_ns"));
-                            }
-                            classScopedPaths.add(sb.toString());
-                        }
-                    }
-                }
+                registerMethodNamespaceIfThis(fn);
             }
         }
     }
@@ -212,87 +287,92 @@ public final class SymbolImporter {
         }
         for (IrModel.FunctionEntry f : ir.functions) {
             monitor.checkCancelled();
-            if (f.rva <= 0) {
-                functionsSkipped++;
-                continue;
-            }
-            Address addr = imageBase.add(f.rva);
-            MemoryBlock blk = memory.getBlock(addr);
-            if (blk == null || !blk.isExecute()) {
-                functionsSkipped++;
-                continue;
-            }
+            importFunction(f);
+        }
+    }
 
-            occupiedFunctionStarts.add(f.rva);
-            Namespace ns = resolveNamespace(f.namespace);
-            String name = sanitizeSymbolName(f.short_name, "func_" + Long.toHexString(f.rva));
+    public void importFunction(IrModel.FunctionEntry f) {
+        if (f == null || f.rva <= 0) {
+            functionsSkipped++;
+            return;
+        }
+        registerMethodNamespaceIfThis(f);
+        Address addr = imageBase.add(f.rva);
+        MemoryBlock blk = memory.getBlock(addr);
+        if (blk == null || !blk.isExecute()) {
+            functionsSkipped++;
+            return;
+        }
 
-            Function fn = funcMgr.getFunctionAt(addr);
-            if (fn == null) {
-                long span = Math.max(1L, f.size);
-                Address end = addr.add(span - 1);
-                if (end.compareTo(blk.getEnd()) > 0) {
-                    end = blk.getEnd();
-                }
+        occupiedFunctionStarts.add(f.rva);
+        Namespace ns = resolveNamespace(f.namespace);
+        String name = sanitizeSymbolName(f.short_name, "func_" + Long.toHexString(f.rva));
+
+        Function fn = funcMgr.getFunctionAt(addr);
+        if (fn == null) {
+            long span = Math.max(1L, f.size);
+            Address end = addr.add(span - 1);
+            if (end.compareTo(blk.getEnd()) > 0) {
+                end = blk.getEnd();
+            }
+            try {
+                fn = funcMgr.createFunction(name, ns, addr, new AddressSet(addr, end), SourceType.IMPORTED);
+                functionsCreated++;
+            } catch (Exception ex) {
+                // Fallback to minimal 1-byte body if pre-existing body overlaps
                 try {
-                    fn = funcMgr.createFunction(name, ns, addr, new AddressSet(addr, end), SourceType.IMPORTED);
+                    fn = funcMgr.createFunction(name, ns, addr, new AddressSet(addr, addr), SourceType.IMPORTED);
                     functionsCreated++;
-                } catch (Exception ex) {
-                    // Fallback to minimal 1-byte body if pre-existing body overlaps
-                    try {
-                        fn = funcMgr.createFunction(name, ns, addr, new AddressSet(addr, addr), SourceType.IMPORTED);
-                        functionsCreated++;
-                    } catch (Exception ex2) {
-                        functionsSkipped++;
-                        continue;
-                    }
+                } catch (Exception ex2) {
+                    functionsSkipped++;
+                    return;
                 }
-            } else {
-                try {
-                    if (!fn.isThunk()) {
-                        fn.setName(name, SourceType.IMPORTED);
-                        fn.setParentNamespace(ns);
-                        if (f.size > 0 && fn.getBody().getNumAddresses() < f.size) {
-                            Address end = addr.add(f.size - 1);
-                            if (end.compareTo(blk.getEnd()) > 0) {
-                                end = blk.getEnd();
-                            }
-                            FunctionIterator after = funcMgr.getFunctions(addr.add(1), true);
-                            if (after.hasNext()) {
-                                Function nextFn = after.next();
-                                Address beforeNext = nextFn.getEntryPoint().previous();
-                                if (beforeNext != null && beforeNext.compareTo(addr) >= 0 && beforeNext.compareTo(end) < 0) {
-                                    end = beforeNext;
-                                }
-                            }
-                            if (end.compareTo(addr) >= 0) {
-                                fn.setBody(new AddressSet(addr, end));
+            }
+        } else {
+            try {
+                if (!fn.isThunk()) {
+                    fn.setName(name, SourceType.IMPORTED);
+                    fn.setParentNamespace(ns);
+                    if (f.size > 0 && fn.getBody().getNumAddresses() < f.size) {
+                        Address end = addr.add(f.size - 1);
+                        if (end.compareTo(blk.getEnd()) > 0) {
+                            end = blk.getEnd();
+                        }
+                        FunctionIterator after = funcMgr.getFunctions(addr.add(1), true);
+                        if (after.hasNext()) {
+                            Function nextFn = after.next();
+                            Address beforeNext = nextFn.getEntryPoint().previous();
+                            if (beforeNext != null && beforeNext.compareTo(addr) >= 0 && beforeNext.compareTo(end) < 0) {
+                                end = beforeNext;
                             }
                         }
+                        if (end.compareTo(addr) >= 0) {
+                            fn.setBody(new AddressSet(addr, end));
+                        }
                     }
-                    functionsUpdated++;
-                } catch (Exception ignored) {
                 }
+                functionsUpdated++;
+            } catch (Exception ignored) {
             }
+        }
 
-            if (fn != null && !fn.isThunk() && f.type_id != null) {
-                applyFunctionSignature(fn, f);
+        if (fn != null && !fn.isThunk() && f.type_id != null) {
+            applyFunctionSignature(fn, f);
+        }
+        if (fn != null && !fn.isThunk()) {
+            if (f.no_return) {
+                fn.setNoReturn(true);
+                functionsNoReturn++;
             }
-            if (fn != null && !fn.isThunk()) {
-                if (f.no_return) {
-                    fn.setNoReturn(true);
-                    functionsNoReturn++;
-                }
-                if (f.frame_flags != null && !f.frame_flags.isEmpty()) {
-                    annotateFrameFlags(fn, f.frame_flags);
-                }
-                if (f.locals != null && !f.locals.isEmpty()) {
-                    importFunctionLocals(fn, f);
-                }
+            if (f.frame_flags != null && !f.frame_flags.isEmpty()) {
+                annotateFrameFlags(fn, f.frame_flags);
             }
-            if (fn != null && f.labels != null && !f.labels.isEmpty()) {
-                importFunctionLabels(fn, f.labels);
+            if (f.locals != null && !f.locals.isEmpty()) {
+                importFunctionLocals(fn, f);
             }
+        }
+        if (fn != null && f.labels != null && !f.labels.isEmpty()) {
+            importFunctionLabels(fn, f.labels);
         }
     }
 
@@ -485,6 +565,21 @@ public final class SymbolImporter {
         if (reg != null) {
             return reg;
         }
+        String upper = irReg.toUpperCase(Locale.ROOT);
+        reg = program.getRegister(upper);
+        if (reg != null) {
+            return reg;
+        }
+        if (upper.startsWith("XMM") && upper.length() >= 5) {
+            char suffix = upper.charAt(upper.length() - 1);
+            String num = upper.substring(3, upper.length() - 1);
+            if (suffix == 'L' || suffix == 'H') {
+                Register sub = program.getRegister("XMM" + num + (suffix == 'L' ? "_Qa" : "_Qb"));
+                if (sub != null) {
+                    return sub;
+                }
+            }
+        }
         if (irReg.startsWith("v") && irReg.length() > 1) {
             try {
                 int idx = Integer.parseInt(irReg.substring(1));
@@ -497,28 +592,167 @@ public final class SymbolImporter {
         return null;
     }
 
+    private record X64FrameDeltas(int rspDelta, Integer rbpDelta) {}
+
+    private X64FrameDeltas computeX64FrameDeltas(Function fn, IrModel.FunctionEntry f) {
+        byte[] buf = new byte[64];
+        int n = 0;
+        try {
+            n = memory.getBytes(fn.getEntryPoint(), buf);
+        } catch (Exception ignored) {
+            n = 0;
+        }
+
+        int pushes = 0;
+        int subAmt = 0;
+        Integer rbpDelta = null;
+        int pos = 0;
+        while (pos < n) {
+            int b0 = buf[pos] & 0xFF;
+            if ((b0 == 0x48 || b0 == 0x4C) && pos + 4 < n && (buf[pos + 1] & 0xFF) == 0x89) {
+                int modrm = buf[pos + 2] & 0xFF;
+                int mod = (modrm >> 6) & 3;
+                int rm = modrm & 7;
+                if (rm == 4 && (buf[pos + 3] & 0xFF) == 0x24) {
+                    if (mod == 1) {
+                        pos += 5;
+                        continue;
+                    }
+                    if (mod == 2 && pos + 7 < n) {
+                        pos += 8;
+                        continue;
+                    }
+                }
+            }
+            if (b0 >= 0x50 && b0 <= 0x57) {
+                pushes += 8;
+                pos += 1;
+                continue;
+            }
+            if (b0 >= 0x40 && b0 <= 0x4F && pos + 1 < n) {
+                int b1 = buf[pos + 1] & 0xFF;
+                if (b1 >= 0x50 && b1 <= 0x57) {
+                    pushes += 8;
+                    pos += 2;
+                    continue;
+                }
+            }
+            if (b0 == 0x48 && pos + 2 < n && ((buf[pos + 1] & 0xFF) == 0x8B && (buf[pos + 2] & 0xFF) == 0xEC
+                    || (buf[pos + 1] & 0xFF) == 0x89 && (buf[pos + 2] & 0xFF) == 0xE5)) {
+                rbpDelta = pushes + subAmt;
+                pos += 3;
+                continue;
+            }
+            if (b0 == 0x48 && pos + 3 < n && (buf[pos + 1] & 0xFF) == 0x83 && (buf[pos + 2] & 0xFF) == 0xEC) {
+                int imm8 = buf[pos + 3];
+                if (imm8 > 0) {
+                    subAmt += imm8;
+                    pos += 4;
+                    continue;
+                }
+            }
+            if (b0 == 0x48 && pos + 6 < n && (buf[pos + 1] & 0xFF) == 0x81 && (buf[pos + 2] & 0xFF) == 0xEC) {
+                int imm32 = (buf[pos + 3] & 0xFF)
+                        | ((buf[pos + 4] & 0xFF) << 8)
+                        | ((buf[pos + 5] & 0xFF) << 16)
+                        | ((buf[pos + 6] & 0xFF) << 24);
+                if (imm32 > 0) {
+                    subAmt += imm32;
+                    pos += 7;
+                    continue;
+                }
+            }
+            if (b0 == 0x48 && pos + 4 < n && (buf[pos + 1] & 0xFF) == 0x8D && (buf[pos + 3] & 0xFF) == 0x24) {
+                int modrm = buf[pos + 2] & 0xFF;
+                if (modrm == 0x6C) {
+                    rbpDelta = pushes + subAmt - buf[pos + 4];
+                    pos += 5;
+                    continue;
+                }
+                if (modrm == 0xAC && pos + 7 < n) {
+                    int disp32 = (buf[pos + 4] & 0xFF)
+                            | ((buf[pos + 5] & 0xFF) << 8)
+                            | ((buf[pos + 6] & 0xFF) << 16)
+                            | ((buf[pos + 7] & 0xFF) << 24);
+                    rbpDelta = pushes + subAmt - disp32;
+                    pos += 8;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        int rspDelta = pushes + subAmt;
+        if (subAmt == 0 && f.frame_size != null && f.frame_size > 0) {
+            rspDelta = pushes + f.frame_size;
+        }
+        return new X64FrameDeltas(rspDelta, rbpDelta);
+    }
+
     private void importFunctionLocals(Function fn, IrModel.FunctionEntry f) {
         if (f.frame_flags != null && f.frame_flags.contains("naked")) {
             return;
         }
-        boolean isPpc = ir.metadata != null && ir.metadata.machine != null
-                && ir.metadata.machine.toLowerCase(java.util.Locale.ROOT).startsWith("powerpc");
 
-        record LocalCandidate(String name, DataType dt, int stackOffset, int length) {}
-        List<LocalCandidate> candidates = new ArrayList<>();
+        X64FrameDeltas x64Deltas = isAmd64 ? computeX64FrameDeltas(fn, f) : null;
+
+        record StackCandidate(String name, DataType dt, int stackOffset, int length) {}
+        record RegCandidate(String name, DataType dt, Register reg, int firstUseOffset) {}
+        List<StackCandidate> stackCandidates = new ArrayList<>();
+        List<RegCandidate> regCandidates = new ArrayList<>();
+
         for (IrModel.VarEntry v : f.locals) {
-            if (v == null || v.dead || v.offset == null) {
+            if (v == null || v.dead) {
                 continue;
             }
+            DataType dt = v.type_id != null ? types.resolve(v.type_id) : null;
+            if (dt == null || dt == DataType.DEFAULT || dt == VoidDataType.dataType || dt.getLength() <= 0) {
+                continue;
+            }
+
+            if ("register".equals(v.storage)) {
+                if (v.register != null && v.first_use_offset != null && v.first_use_offset >= 0) {
+                    Register reg = resolveProgramRegister(v.register);
+                    if (reg != null && dt.getLength() <= reg.getMinimumByteSize()) {
+                        String cname = sanitizeSymbolName(v.name, "loc_reg_" + reg.getName());
+                        regCandidates.add(new RegCandidate(cname, dt, reg, v.first_use_offset));
+                    }
+                }
+                continue;
+            }
+
+            if (v.offset == null) {
+                continue;
+            }
+
             int stackOff;
-            if (isPpc) {
+            if (isPowerPc) {
                 if (!"stack".equals(v.storage) || !"r1".equals(v.register)
                         || f.frame_size == null || v.offset >= f.frame_size) {
                     continue;
                 }
                 stackOff = v.offset - f.frame_size;
+            } else if (isAmd64) {
+                boolean isRspRel = ("fp_rel".equals(v.storage) && "rsp".equals(f.frame_local_base))
+                        || ("stack".equals(v.storage) && "rsp".equals(v.register));
+                boolean isRbpRel = ("fp_rel".equals(v.storage) && "rbp".equals(f.frame_local_base))
+                        || "bprel".equals(v.storage)
+                        || ("stack".equals(v.storage) && "rbp".equals(v.register));
+                if (isRspRel) {
+                    if (x64Deltas == null || x64Deltas.rspDelta() <= 0) {
+                        continue;
+                    }
+                    stackOff = v.offset - x64Deltas.rspDelta();
+                } else if (isRbpRel) {
+                    stackOff = (x64Deltas != null && x64Deltas.rbpDelta() != null)
+                            ? (v.offset - x64Deltas.rbpDelta())
+                            : v.offset;
+                } else {
+                    continue;
+                }
             } else {
                 boolean isBpRel = "bprel".equals(v.storage)
+                        || ("fp_rel".equals(v.storage) && "ebp".equals(f.frame_local_base))
                         || ("stack".equals(v.storage) && ("ebp".equals(v.register) || "rbp".equals(v.register)));
                 if (!isBpRel) {
                     continue;
@@ -528,46 +762,51 @@ public final class SymbolImporter {
             if (stackOff >= 0) {
                 continue;
             }
-            DataType dt = v.type_id != null ? types.resolve(v.type_id) : null;
-            if (dt == null || dt == DataType.DEFAULT || dt == VoidDataType.dataType || dt.getLength() <= 0) {
-                continue;
-            }
             String rawName = (v.name != null && !v.name.isEmpty())
                     ? v.name
                     : ("local_" + Integer.toHexString(-stackOff));
-            candidates.add(new LocalCandidate(sanitizeSymbolName(rawName, "local_var"), dt, stackOff, dt.getLength()));
+            stackCandidates.add(new StackCandidate(sanitizeSymbolName(rawName, "local_var"), dt, stackOff, dt.getLength()));
         }
-        if (candidates.isEmpty()) {
+        if (stackCandidates.isEmpty() && regCandidates.isEmpty()) {
             return;
         }
 
         // Prefer lower offsets first and larger composite types when lexical blocks reuse the exact same slot.
-        candidates.sort(Comparator.comparingInt(LocalCandidate::stackOffset)
+        stackCandidates.sort(Comparator.comparingInt(StackCandidate::stackOffset)
                 .thenComparingInt(c -> -c.length()));
 
         Set<String> usedNames = new HashSet<>();
         usedNames.add("this");
-        List<int[]> occupied = new ArrayList<>();
+        List<int[]> occupiedStack = new ArrayList<>();
+        Set<String> occupiedRegs = new HashSet<>();
         for (Parameter p : fn.getParameters()) {
             usedNames.add(p.getName());
             if (p.isStackVariable()) {
                 int s = p.getStackOffset();
-                occupied.add(new int[]{s, s + Math.max(1, p.getLength())});
+                occupiedStack.add(new int[]{s, s + Math.max(1, p.getLength())});
+            }
+            Register pr = p.getRegister();
+            if (pr != null) {
+                occupiedRegs.add(pr.getBaseRegister().getName() + "@0");
             }
         }
         for (Variable existing : fn.getLocalVariables()) {
             usedNames.add(existing.getName());
             if (existing.isStackVariable()) {
                 int s = existing.getStackOffset();
-                occupied.add(new int[]{s, s + Math.max(1, existing.getLength())});
+                occupiedStack.add(new int[]{s, s + Math.max(1, existing.getLength())});
+            }
+            Register er = existing.getRegister();
+            if (er != null) {
+                occupiedRegs.add(er.getBaseRegister().getName() + "@" + existing.getFirstUseOffset());
             }
         }
 
-        for (LocalCandidate c : candidates) {
+        for (StackCandidate c : stackCandidates) {
             int cStart = c.stackOffset();
             int cEnd = cStart + c.length();
             boolean overlaps = false;
-            for (int[] sp : occupied) {
+            for (int[] sp : occupiedStack) {
                 if (cStart < sp[1] && sp[0] < cEnd) {
                     overlaps = true;
                     break;
@@ -585,8 +824,29 @@ public final class SymbolImporter {
             try {
                 LocalVariableImpl lv = new LocalVariableImpl(uniqueName, c.dt(), cStart, program, SourceType.IMPORTED);
                 fn.addLocalVariable(lv, SourceType.IMPORTED);
-                occupied.add(new int[]{cStart, cEnd});
+                occupiedStack.add(new int[]{cStart, cEnd});
                 localsImported++;
+            } catch (Exception ex) {
+                localsSkipped++;
+            }
+        }
+
+        for (RegCandidate c : regCandidates) {
+            String regKey = c.reg().getBaseRegister().getName() + "@" + c.firstUseOffset();
+            if (!occupiedRegs.add(regKey)) {
+                localsSkipped++;
+                continue;
+            }
+            String uniqueName = c.name();
+            int suffix = 1;
+            while (!usedNames.add(uniqueName)) {
+                uniqueName = c.name() + "_" + suffix++;
+            }
+            try {
+                LocalVariableImpl lv = new LocalVariableImpl(
+                        uniqueName, c.firstUseOffset(), c.dt(), c.reg(), program, SourceType.IMPORTED);
+                fn.addLocalVariable(lv, SourceType.IMPORTED);
+                regLocalsImported++;
             } catch (Exception ex) {
                 localsSkipped++;
             }
@@ -633,30 +893,34 @@ public final class SymbolImporter {
         if (ir.labels == null || ir.labels.isEmpty()) {
             return;
         }
-        Namespace globalNs = program.getGlobalNamespace();
         for (IrModel.LabelEntry lbl : ir.labels) {
             monitor.checkCancelled();
-            if (lbl == null || lbl.rva <= 0 || lbl.name == null || lbl.name.isEmpty()) {
-                continue;
+            importTopLevelLabel(lbl);
+        }
+    }
+
+    public void importTopLevelLabel(IrModel.LabelEntry lbl) {
+        if (lbl == null || lbl.rva <= 0 || lbl.name == null || lbl.name.isEmpty()) {
+            return;
+        }
+        Namespace globalNs = program.getGlobalNamespace();
+        Address laddr = imageBase.add(lbl.rva);
+        MemoryBlock blk = memory.getBlock(laddr);
+        if (blk == null || !blk.isExecute()) {
+            return;
+        }
+        String clean = sanitizeSymbolName(lbl.name, "lbl_" + Long.toHexString(lbl.rva));
+        if (symTab.getSymbol(clean, laddr, globalNs) != null) {
+            return;
+        }
+        try {
+            Symbol existingPrimary = symTab.getPrimarySymbol(laddr);
+            Symbol created = symTab.createLabel(laddr, clean, globalNs, SourceType.IMPORTED);
+            if (existingPrimary == null || existingPrimary.getSource() == SourceType.DEFAULT) {
+                created.setPrimary();
             }
-            Address laddr = imageBase.add(lbl.rva);
-            MemoryBlock blk = memory.getBlock(laddr);
-            if (blk == null || !blk.isExecute()) {
-                continue;
-            }
-            String clean = sanitizeSymbolName(lbl.name, "lbl_" + Long.toHexString(lbl.rva));
-            if (symTab.getSymbol(clean, laddr, globalNs) != null) {
-                continue;
-            }
-            try {
-                Symbol existingPrimary = symTab.getPrimarySymbol(laddr);
-                Symbol created = symTab.createLabel(laddr, clean, globalNs, SourceType.IMPORTED);
-                if (existingPrimary == null || existingPrimary.getSource() == SourceType.DEFAULT) {
-                    created.setPrimary();
-                }
-                labelsImported++;
-            } catch (Exception ignored) {
-            }
+            labelsImported++;
+        } catch (Exception ignored) {
         }
     }
 
@@ -666,50 +930,153 @@ public final class SymbolImporter {
         }
         for (IrModel.GlobalEntry g : ir.globals) {
             monitor.checkCancelled();
-            if (g.rva <= 0) {
-                globalsSkipped++;
-                continue;
-            }
-            Address addr = imageBase.add(g.rva);
-            MemoryBlock blk = memory.getBlock(addr);
-            if (blk == null) {
-                globalsSkipped++;
-                continue;
-            }
+            importGlobal(g);
+        }
+    }
 
-            Namespace ns = resolveNamespace(g.namespace);
-            String name = sanitizeSymbolName(g.short_name, "dat_" + Long.toHexString(g.rva));
-            try {
-                Symbol existing = symTab.getPrimarySymbol(addr);
-                if (existing == null || existing.getSource() == SourceType.DEFAULT) {
-                    Symbol sym = symTab.createLabel(addr, name, ns, SourceType.IMPORTED);
-                    sym.setPrimary();
-                } else if (!occupiedFunctionStarts.contains(g.rva)) {
-                    symTab.createLabel(addr, name, ns, SourceType.IMPORTED);
+    public void importGlobal(IrModel.GlobalEntry g) {
+        if (g == null) {
+            globalsSkipped++;
+            return;
+        }
+        if ("tls_global".equals(g.scope) || "tls_local".equals(g.scope)) {
+            importTlsGlobal(g);
+            return;
+        }
+        if (g.rva <= 0) {
+            globalsSkipped++;
+            return;
+        }
+        Address addr = imageBase.add(g.rva);
+        MemoryBlock blk = memory.getBlock(addr);
+        if (blk == null) {
+            globalsSkipped++;
+            return;
+        }
+
+        Namespace ns = resolveNamespace(g.namespace);
+        String name = sanitizeSymbolName(g.short_name, "dat_" + Long.toHexString(g.rva));
+        try {
+            Symbol existing = symTab.getPrimarySymbol(addr);
+            if (existing == null || existing.getSource() == SourceType.DEFAULT) {
+                Symbol sym = symTab.createLabel(addr, name, ns, SourceType.IMPORTED);
+                sym.setPrimary();
+            } else if (!occupiedFunctionStarts.contains(g.rva)) {
+                symTab.createLabel(addr, name, ns, SourceType.IMPORTED);
+            }
+            globalsLabeled++;
+        } catch (Exception ex) {
+            globalsSkipped++;
+            return;
+        }
+
+        if (!blk.isExecute() && g.type_id != null && g.type_id != 0) {
+            DataType dt = types.resolve(g.type_id);
+            int len = dt != null ? dt.getLength() : 0;
+            if (len > 0 && dt != DataType.DEFAULT) {
+                Address end = addr.add(len - 1);
+                if (end.compareTo(blk.getEnd()) <= 0 && DataUtilities.isUndefinedRange(program, addr, end)) {
+                    try {
+                        DataUtilities.createData(program, addr, dt, len, ClearDataMode.CLEAR_ALL_UNDEFINED_CONFLICT_DATA);
+                        globalsTyped++;
+                    } catch (Exception ignored) {
+                    }
                 }
-                globalsLabeled++;
-            } catch (Exception ex) {
-                globalsSkipped++;
-                continue;
             }
+        } else {
+            tryTypeConstantPoolSymbol(addr, blk, g.name != null ? g.name : g.short_name);
+        }
+    }
 
-            if (!blk.isExecute() && g.type_id != null && g.type_id != 0) {
-                DataType dt = types.resolve(g.type_id);
-                int len = dt != null ? dt.getLength() : 0;
-                if (len > 0 && dt != DataType.DEFAULT) {
-                    Address end = addr.add(len - 1);
-                    if (end.compareTo(blk.getEnd()) <= 0 && DataUtilities.isUndefinedRange(program, addr, end)) {
-                        try {
-                            DataUtilities.createData(program, addr, dt, len, ClearDataMode.CLEAR_ALL_UNDEFINED_CONFLICT_DATA);
-                            globalsTyped++;
-                        } catch (Exception ignored) {
+    private void importTlsGlobal(IrModel.GlobalEntry g) {
+        if (g.tls_offset == null || g.tls_offset < 0) {
+            globalsSkipped++;
+            return;
+        }
+        Address tlsStart = resolvePeTlsTemplateStart();
+        if (tlsStart == null) {
+            globalsSkipped++;
+            return;
+        }
+        Address addr = tlsStart.add(g.tls_offset);
+        MemoryBlock blk = memory.getBlock(addr);
+        if (blk == null || !blk.isInitialized()) {
+            globalsSkipped++;
+            return;
+        }
+
+        Namespace ns = resolveNamespace(g.namespace);
+        String name = sanitizeSymbolName(g.short_name, "tls_" + Integer.toHexString(g.tls_offset));
+        try {
+            Symbol existing = symTab.getPrimarySymbol(addr);
+            if (existing == null || existing.getSource() == SourceType.DEFAULT) {
+                Symbol sym = symTab.createLabel(addr, name, ns, SourceType.IMPORTED);
+                sym.setPrimary();
+            } else {
+                symTab.createLabel(addr, name, ns, SourceType.IMPORTED);
+            }
+            globalsLabeled++;
+            tlsGlobalsImported++;
+        } catch (Exception ex) {
+            globalsSkipped++;
+            return;
+        }
+
+        if (!blk.isExecute() && g.type_id != null && g.type_id != 0) {
+            DataType dt = types.resolve(g.type_id);
+            int len = dt != null ? dt.getLength() : 0;
+            if (len > 0 && dt != DataType.DEFAULT) {
+                Address end = addr.add(len - 1);
+                if (end.compareTo(blk.getEnd()) <= 0 && DataUtilities.isUndefinedRange(program, addr, end)) {
+                    try {
+                        DataUtilities.createData(program, addr, dt, len, ClearDataMode.CLEAR_ALL_UNDEFINED_CONFLICT_DATA);
+                        globalsTyped++;
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    private Address resolvePeTlsTemplateStart() {
+        if (peTlsTemplateResolved) {
+            return peTlsTemplateStart;
+        }
+        peTlsTemplateResolved = true;
+        try {
+            if (memory.getShort(imageBase) == 0x5A4D) {
+                int peOff = memory.getInt(imageBase.add(0x3C));
+                if (peOff > 0 && peOff < 0x10000 && memory.getInt(imageBase.add(peOff)) == 0x00004550) {
+                    Address optAddr = imageBase.add(peOff + 24L);
+                    int magic = memory.getShort(optAddr) & 0xFFFF;
+                    int ddOffset = (magic == 0x20B) ? 112 : (magic == 0x10B ? 96 : -1);
+                    if (ddOffset > 0) {
+                        int tlsDirRva = memory.getInt(optAddr.add(ddOffset + 9L * 8L));
+                        int tlsDirSz = memory.getInt(optAddr.add(ddOffset + 9L * 8L + 4L));
+                        if (tlsDirRva > 0 && tlsDirSz > 0) {
+                            Address tlsDir = imageBase.add(Integer.toUnsignedLong(tlsDirRva));
+                            long startRawVa = (magic == 0x20B)
+                                    ? memory.getLong(tlsDir)
+                                    : Integer.toUnsignedLong(memory.getInt(tlsDir));
+                            if (startRawVa != 0) {
+                                Address candidate = imageBase.getNewAddress(startRawVa);
+                                MemoryBlock blk = memory.getBlock(candidate);
+                                if (blk != null && blk.isInitialized()) {
+                                    peTlsTemplateStart = candidate;
+                                    return peTlsTemplateStart;
+                                }
+                            }
                         }
                     }
                 }
-            } else {
-                tryTypeConstantPoolSymbol(addr, blk, g.name != null ? g.name : g.short_name);
             }
+        } catch (Exception ignored) {
         }
+        MemoryBlock tlsBlk = memory.getBlock(".tls");
+        if (tlsBlk != null && tlsBlk.isInitialized()) {
+            peTlsTemplateStart = tlsBlk.getStart();
+        }
+        return peTlsTemplateStart;
     }
 
     private void importThunks(TaskMonitor monitor) throws Exception {
@@ -718,48 +1085,52 @@ public final class SymbolImporter {
         }
         for (IrModel.ThunkEntry t : ir.thunks) {
             monitor.checkCancelled();
-            if (t.rva <= 0 || occupiedFunctionStarts.contains(t.rva)) {
-                continue;
+            importThunk(t);
+        }
+    }
+
+    public void importThunk(IrModel.ThunkEntry t) {
+        if (t == null || t.rva <= 0 || occupiedFunctionStarts.contains(t.rva)) {
+            return;
+        }
+        Address addr = imageBase.add(t.rva);
+        MemoryBlock blk = memory.getBlock(addr);
+        if (blk == null || !blk.isExecute()) {
+            thunksSkipped++;
+            return;
+        }
+        Namespace ns = resolveNamespace(t.namespace);
+        String name = sanitizeSymbolName(t.short_name, "thunk_" + Long.toHexString(t.rva));
+        Function fn = funcMgr.getFunctionAt(addr);
+        if (fn == null) {
+            long span = Math.max(1L, t.size);
+            Address end = addr.add(span - 1);
+            if (end.compareTo(blk.getEnd()) > 0) {
+                end = blk.getEnd();
             }
-            Address addr = imageBase.add(t.rva);
-            MemoryBlock blk = memory.getBlock(addr);
-            if (blk == null || !blk.isExecute()) {
-                thunksSkipped++;
-                continue;
-            }
-            Namespace ns = resolveNamespace(t.namespace);
-            String name = sanitizeSymbolName(t.short_name, "thunk_" + Long.toHexString(t.rva));
-            Function fn = funcMgr.getFunctionAt(addr);
-            if (fn == null) {
-                long span = Math.max(1L, t.size);
-                Address end = addr.add(span - 1);
-                if (end.compareTo(blk.getEnd()) > 0) {
-                    end = blk.getEnd();
-                }
+            try {
+                funcMgr.createFunction(name, ns, addr, new AddressSet(addr, end), SourceType.IMPORTED);
+                occupiedFunctionStarts.add(t.rva);
+                thunksImported++;
+            } catch (Exception ex) {
                 try {
-                    funcMgr.createFunction(name, ns, addr, new AddressSet(addr, end), SourceType.IMPORTED);
+                    funcMgr.createFunction(name, ns, addr, new AddressSet(addr, addr), SourceType.IMPORTED);
                     occupiedFunctionStarts.add(t.rva);
                     thunksImported++;
-                } catch (Exception ex) {
-                    try {
-                        funcMgr.createFunction(name, ns, addr, new AddressSet(addr, addr), SourceType.IMPORTED);
-                        occupiedFunctionStarts.add(t.rva);
-                        thunksImported++;
-                    } catch (Exception ex2) {
-                        thunksSkipped++;
-                    }
-                }
-            } else {
-                try {
-                    if (!fn.isThunk()) {
-                        fn.setName(name, SourceType.IMPORTED);
-                        fn.setParentNamespace(ns);
-                    }
-                    occupiedFunctionStarts.add(t.rva);
-                    thunksImported++;
-                } catch (Exception ex) {
+                } catch (Exception ex2) {
                     thunksSkipped++;
                 }
+            }
+        } else {
+            try {
+                if (!fn.isThunk()) {
+                    fn.setName(name, SourceType.IMPORTED);
+                    fn.setParentNamespace(ns);
+                }
+                occupiedFunctionStarts.add(t.rva);
+                thunksImported++;
+            } catch (Exception ex) {
+                thunksSkipped++;
             }
         }
     }
@@ -770,68 +1141,253 @@ public final class SymbolImporter {
         }
         for (IrModel.PublicEntry p : ir.publics) {
             monitor.checkCancelled();
-            if (p.rva <= 0 || occupiedFunctionStarts.contains(p.rva)) {
-                continue;
-            }
-            Address addr = imageBase.add(p.rva);
-            MemoryBlock blk = memory.getBlock(addr);
-            if (blk == null) {
-                publicsSkipped++;
-                continue;
-            }
-            Structure vft = (p.vftable_class_id != null && !blk.isExecute()) ? types.getVftable(p.vftable_class_id) : null;
-            int vlen = vft != null ? vft.getLength() : 0;
-            boolean canTypeVft = false;
-            if (vlen > 0) {
-                Address end = addr.add(vlen - 1);
-                canTypeVft = end.compareTo(blk.getEnd()) <= 0 && DataUtilities.isUndefinedRange(program, addr, end);
-            }
+            importPublic(p, monitor);
+        }
+    }
 
-            Symbol primary = symTab.getPrimarySymbol(addr);
-            if (primary == null || primary.getSource() == SourceType.DEFAULT) {
-                boolean labeled = false;
-                if (p.name != null && p.name.startsWith("?")) {
-                    try {
-                        MicrosoftMangledContext ctx = demangler.createMangledContext(p.name, demanglerOpts, program, addr);
-                        DemangledObject demObj = demangler.demangle(ctx);
-                        if (demObj != null && !(demObj instanceof DemangledString && blk.isExecute())) {
-                            boolean applied = demObj.applyTo(program, addr, demanglerOpts, monitor);
-                            Symbol after = symTab.getPrimarySymbol(addr);
-                            if (applied && after != null && after.getSource() != SourceType.DEFAULT) {
-                                publicsLabeled++;
-                                publicsDemangled++;
-                                if (demObj instanceof DemangledString && program.getListing().getDataAt(addr) != null) {
-                                    publicStringsTyped++;
-                                }
-                                labeled = true;
-                            }
-                        }
-                    } catch (Exception ignored) {
-                    }
-                }
-                if (!labeled) {
-                    Namespace ns = resolveNamespace(p.namespace);
-                    String name = sanitizeSymbolName(p.short_name, "pub_" + Long.toHexString(p.rva));
-                    try {
-                        Symbol s = symTab.createLabel(addr, name, ns, SourceType.IMPORTED);
-                        s.setPrimary();
-                        publicsLabeled++;
-                    } catch (Exception ex) {
-                        publicsSkipped++;
-                    }
-                }
-            }
+    public void importPublic(IrModel.PublicEntry p, TaskMonitor monitor) {
+        if (p == null || p.rva <= 0 || occupiedFunctionStarts.contains(p.rva)) {
+            return;
+        }
+        Address addr = imageBase.add(p.rva);
+        MemoryBlock blk = memory.getBlock(addr);
+        if (blk == null) {
+            publicsSkipped++;
+            return;
+        }
+        Structure vft = (p.vftable_class_id != null && !blk.isExecute()) ? types.getVftable(p.vftable_class_id) : null;
+        int vlen = vft != null ? vft.getLength() : 0;
+        boolean canTypeVft = false;
+        if (vlen > 0) {
+            Address end = addr.add(vlen - 1);
+            canTypeVft = end.compareTo(blk.getEnd()) <= 0 && DataUtilities.isUndefinedRange(program, addr, end);
+        }
 
-            if (canTypeVft) {
+        Symbol primary = symTab.getPrimarySymbol(addr);
+        if (primary == null || primary.getSource() == SourceType.DEFAULT) {
+            boolean labeled = false;
+            if (p.name != null && p.name.startsWith("?")) {
                 try {
-                    DataUtilities.createData(program, addr, vft, vlen, ClearDataMode.CLEAR_ALL_CONFLICT_DATA);
-                    vftablesTyped++;
+                    MicrosoftMangledContext ctx = demangler.createMangledContext(p.name, demanglerOpts, program, addr);
+                    DemangledObject demObj = demangler.demangle(ctx);
+                    if (demObj != null && !(demObj instanceof DemangledString && blk.isExecute())) {
+                        boolean applied = demObj.applyTo(program, addr, demanglerOpts, monitor);
+                        Symbol after = symTab.getPrimarySymbol(addr);
+                        if (applied && after != null && after.getSource() != SourceType.DEFAULT) {
+                            publicsLabeled++;
+                            publicsDemangled++;
+                            if (demObj instanceof DemangledString && program.getListing().getDataAt(addr) != null) {
+                                publicStringsTyped++;
+                            }
+                            labeled = true;
+                        }
+                    }
                 } catch (Exception ignored) {
                 }
-            } else if (!blk.isExecute()) {
-                tryTypeConstantPoolSymbol(addr, blk, p.name != null ? p.name : p.short_name);
+            }
+            if (!labeled) {
+                Namespace ns = resolveNamespace(p.namespace);
+                String name = sanitizeSymbolName(p.short_name, "pub_" + Long.toHexString(p.rva));
+                try {
+                    Symbol s = symTab.createLabel(addr, name, ns, SourceType.IMPORTED);
+                    s.setPrimary();
+                    publicsLabeled++;
+                } catch (Exception ex) {
+                    publicsSkipped++;
+                }
             }
         }
+
+        if (canTypeVft) {
+            try {
+                DataUtilities.createData(program, addr, vft, vlen, ClearDataMode.CLEAR_ALL_CONFLICT_DATA);
+                vftablesTyped++;
+            } catch (Exception ignored) {
+            }
+        } else if (!blk.isExecute()) {
+            tryTypeConstantPoolSymbol(addr, blk, p.name != null ? p.name : p.short_name);
+        }
+    }
+
+    public void importCallSite(long rva, int typeId) {
+        if (rva <= 0) {
+            callSitesSkipped++;
+            return;
+        }
+        Address callAddr = imageBase.add(rva);
+        MemoryBlock blk = memory.getBlock(callAddr);
+        if (blk == null || !blk.isExecute()) {
+            callSitesSkipped++;
+            return;
+        }
+        Function fn = funcMgr.getFunctionContaining(callAddr);
+        if (fn == null || fn.isThunk()) {
+            callSitesSkipped++;
+            return;
+        }
+        DataType dt = types.resolve(typeId);
+        if (dt instanceof Pointer ptr) {
+            dt = ptr.getDataType();
+        }
+        if (!(dt instanceof FunctionDefinition fdef)) {
+            callSitesSkipped++;
+            return;
+        }
+
+        try {
+            FunctionDefinition sig = fdef;
+            if (!isX86 && "__thiscall".equals(fdef.getCallingConventionName())) {
+                ParameterDefinition[] args = fdef.getArguments();
+                if (args.length > 0 && "this".equals(args[0].getName())) {
+                    FunctionDefinitionDataType copy = new FunctionDefinitionDataType(fdef, program.getDataTypeManager());
+                    copy.setCallingConvention(types.getDefaultCallingConventionName());
+                    sig = copy;
+                }
+            }
+            HighFunctionDBUtil.writeOverride(fn, callAddr, sig);
+            overriddenCallSites.add(rva);
+            callSitesApplied++;
+        } catch (Exception ex) {
+            callSitesSkipped++;
+        }
+    }
+
+    public void importHeapAllocSite(long rva, int instrSize, int typeId) {
+        if (rva <= 0 || typeId <= 0) {
+            return;
+        }
+        Address callAddr = imageBase.add(rva);
+        MemoryBlock blk = memory.getBlock(callAddr);
+        if (blk == null || !blk.isExecute()) {
+            return;
+        }
+        Function fn = funcMgr.getFunctionContaining(callAddr);
+        if (fn == null || fn.isThunk()) {
+            return;
+        }
+        DataType allocDt = types.resolve(typeId);
+        if (allocDt == null || allocDt == DataType.DEFAULT || allocDt instanceof VoidDataType) {
+            return;
+        }
+
+        Listing listing = program.getListing();
+        String note = "PDB heap alloc: " + allocDt.getDisplayName();
+        String existing = listing.getComment(CommentType.EOL, callAddr);
+        if (existing == null || !existing.contains(note)) {
+            listing.setComment(callAddr, CommentType.EOL,
+                    (existing == null || existing.isBlank()) ? note : (existing + "\n" + note));
+            heapAllocSitesAnnotated++;
+        }
+
+        if (overriddenCallSites.contains(rva) || !(isAmd64 || isX86) || instrSize != 5) {
+            return;
+        }
+        try {
+            if (callAddr.add(4).compareTo(blk.getEnd()) > 0) {
+                return;
+            }
+            if ((memory.getByte(callAddr) & 0xFF) != 0xE8) {
+                return;
+            }
+            int rel = memory.getInt(callAddr.add(1));
+            Address targetAddr = callAddr.add(5L + rel);
+            Function callee = funcMgr.getFunctionAt(targetAddr);
+            if (callee == null || !isGenericAllocReturn(callee.getReturnType())) {
+                return;
+            }
+
+            DataTypeManager dtm = program.getDataTypeManager();
+            DataType ptrRet = new PointerDataType(allocDt, pointerSize, dtm);
+            FunctionDefinitionDataType allocSig = new FunctionDefinitionDataType("_alloc_override", dtm);
+            allocSig.setReturnType(ptrRet);
+            String cc = callee.getCallingConventionName();
+            if (cc != null && !cc.isEmpty()) {
+                allocSig.setCallingConvention(cc);
+            }
+            List<ParameterDefinition> params = new ArrayList<>();
+            for (Parameter p : callee.getParameters()) {
+                if ("__thiscall".equals(cc) && p.isAutoParameter()) {
+                    continue;
+                }
+                params.add(new ParameterDefinitionImpl(p.getName(), p.getDataType(), null));
+            }
+            allocSig.setArguments(params.toArray(new ParameterDefinition[0]));
+            allocSig.setVarArgs(callee.hasVarArgs());
+            allocSig.setNoReturn(callee.hasNoReturn());
+
+            HighFunctionDBUtil.writeOverride(fn, callAddr, allocSig);
+            overriddenCallSites.add(rva);
+            heapAllocSitesOverridden++;
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static boolean isGenericAllocReturn(DataType retDt) {
+        if (retDt == null || retDt == DataType.DEFAULT || retDt instanceof Undefined) {
+            return true;
+        }
+        if (retDt instanceof Pointer ptr) {
+            DataType base = ptr.getDataType();
+            return base == null || base == DataType.DEFAULT || base instanceof VoidDataType
+                    || base instanceof Undefined;
+        }
+        return false;
+    }
+
+    private static final int MAX_INLINE_COMMENTS_PER_ADDR = 8;
+
+    public void importInlineSite(
+            long rva,
+            long len,
+            int inlineeIdx,
+            int fileId,
+            int line,
+            List<String> inlinees,
+            SourceMapImporter sourceMaps) {
+        if (rva <= 0 || inlinees == null || inlineeIdx < 0 || inlineeIdx >= inlinees.size()) {
+            return;
+        }
+        String inlineeName = inlinees.get(inlineeIdx);
+        if (inlineeName == null || inlineeName.isEmpty()) {
+            return;
+        }
+        Address addr = imageBase.add(rva);
+        MemoryBlock blk = memory.getBlock(addr);
+        if (blk == null || !blk.isExecute()) {
+            return;
+        }
+
+        String basename = (sourceMaps != null && fileId >= 0) ? sourceMaps.getBasename(fileId) : null;
+        StringBuilder sb = new StringBuilder("[inlined] ").append(inlineeName);
+        if (basename != null && !basename.isEmpty()) {
+            sb.append(" (").append(basename);
+            if (line > 0) {
+                sb.append(':').append(line);
+            }
+            sb.append(')');
+        }
+        String note = sb.toString();
+
+        Listing listing = program.getListing();
+        String existing = listing.getComment(CommentType.PRE, addr);
+        if (existing != null) {
+            if (existing.contains(note)) {
+                return;
+            }
+            int lineCount = 1;
+            for (int i = 0; i < existing.length(); i++) {
+                if (existing.charAt(i) == '\n') {
+                    lineCount++;
+                }
+            }
+            if (lineCount >= MAX_INLINE_COMMENTS_PER_ADDR) {
+                return;
+            }
+            listing.setComment(addr, CommentType.PRE, existing + "\n" + note);
+        } else {
+            listing.setComment(addr, CommentType.PRE, note);
+        }
+        inlineSitesAnnotated++;
     }
 
     private static final Pattern REAL32_POOL_PATTERN = Pattern.compile("^__real@[0-9a-fA-F]{8}$");
