@@ -861,4 +861,228 @@ class TestExporter < Minitest::Test
     assert_equal ["NS"], ir[:constants].first[:namespace]
     assert_equal 64, ir[:constants].first[:value]
   end
+
+  def test_x64_registers_and_modern_pdb_features_and_streaming
+    require "tmpdir"
+
+    cls_ti   = 0x1090
+    fl_cls   = 0x1091
+    args2_ti = 0x1092
+    args1_ti = 0x1093
+    fn_ti    = 0x1094
+    cs_ti    = 0x1095
+    cs_ptr   = 0x1096
+    mfunc_id = 0x1097
+    func_id  = 0x1098
+    str_id   = 0x1099
+
+    tpi_map = {
+      cls_ti   => FakeTypeRec.new(cls_ti, :structure, FakeClassPayload.new(0, FakeTypeProps.new(false, false), fl_cls, 0, FakeNumeric.new(16), "Actor", nil)),
+      args2_ti => FakeTypeRec.new(args2_ti, :arglist, FakeArgList.new([0x74, 0x75])),
+      args1_ti => FakeTypeRec.new(args1_ti, :arglist, FakeArgList.new([0x74])),
+      fn_ti    => FakeTypeRec.new(fn_ti, :procedure, FakeProcPayload.new(0x03, :near_c, args2_ti)),
+      cs_ti    => FakeTypeRec.new(cs_ti, :procedure, FakeProcPayload.new(0x74, :near_c, args1_ti)),
+      cs_ptr   => FakeTypeRec.new(cs_ptr, :pointer, FakePointerPayload.new(FakePtrAttrs.new(:near64, 8), cs_ti, 8, false, false))
+    }
+    tpi = Object.new
+    tpi.define_singleton_method(:records) { tpi_map.values }
+    tpi.define_singleton_method(:[]) { |id| tpi_map[id] }
+
+    fake_mfunc_id_cls = Struct.new(:parent_type, :function_type, :name)
+    fake_func_id_cls = Struct.new(:parent_scope, :function_type, :name)
+    ipi_map = {
+      str_id   => FakeTypeRec.new(str_id, :string_id, FakeStringId.new(0, "Util")),
+      mfunc_id => FakeTypeRec.new(mfunc_id, :mfunc_id, fake_mfunc_id_cls.new(cls_ti, cs_ti, "Tick")),
+      func_id  => FakeTypeRec.new(func_id, :func_id, fake_func_id_cls.new(str_id, cs_ti, "Clamp"))
+    }
+    ipi = Object.new
+    ipi.define_singleton_method(:records) { ipi_map.values }
+    ipi.define_singleton_method(:[]) { |id| ipi_map[id] }
+
+    pr = PDB::CodeView::SymbolPayloads::Proc32.new
+    pr.name = "RunStep"
+    pr.segment = 1
+    pr.offset = 0x200
+    pr.code_size = 0x80
+    pr.type_index = fn_ti
+
+    # Parameters & locals via S_LOCAL + S_DEFRANGE_* + post-S_LOCAL S_FRAMEPROC + duplicate S_REGREL32
+    loc_p0 = PDB::CodeView::SymbolPayloads::Local.new
+    loc_p0.name = "count"
+    loc_p0.type_index = 0x74
+    loc_p0.flags = 0x1
+    dr_p0_later = PDB::CodeView::SymbolPayloads::DefRangeRegister.new
+    dr_p0_later.register = 329 # rbx (saved later)
+    dr_p0_later.range = PDB::CodeView::SymbolPayloads::LocalVarAddrRange.new.tap do |r|
+      r.offset_start = 0x220; r.section_start = 1; r.length = 0x40
+    end
+    dr_p0_entry = PDB::CodeView::SymbolPayloads::DefRangeRegister.new
+    dr_p0_entry.register = 330 # rcx (entry param 0)
+    dr_p0_entry.range = PDB::CodeView::SymbolPayloads::LocalVarAddrRange.new.tap do |r|
+      r.offset_start = 0x200; r.section_start = 1; r.length = 0x20
+    end
+
+    loc_p1 = PDB::CodeView::SymbolPayloads::Local.new
+    loc_p1.name = "flags"
+    loc_p1.type_index = 0x75
+    loc_p1.flags = 0x1
+    dr_p1 = PDB::CodeView::SymbolPayloads::DefRangeRegister.new
+    dr_p1.register = 331 # rdx
+    dr_p1.range = PDB::CodeView::SymbolPayloads::LocalVarAddrRange.new.tap do |r|
+      r.offset_start = 0x200; r.section_start = 1; r.length = 0x18
+    end
+
+    loc_stk = PDB::CodeView::SymbolPayloads::Local.new
+    loc_stk.name = "tmpBuf"
+    loc_stk.type_index = cls_ti
+    loc_stk.flags = 0x0
+    dr_stk = PDB::CodeView::SymbolPayloads::DefRangeFramePointerRelFullScope.new
+    dr_stk.offset = 32
+
+    loc_reg = PDB::CodeView::SymbolPayloads::Local.new
+    loc_reg.name = "vecReg"
+    loc_reg.type_index = 0x40
+    loc_reg.flags = 0x0
+    dr_reg = PDB::CodeView::SymbolPayloads::DefRangeRegister.new
+    dr_reg.register = 194 # xmm0l
+    dr_reg.range = PDB::CodeView::SymbolPayloads::LocalVarAddrRange.new.tap do |r|
+      r.offset_start = 0x218; r.section_start = 1; r.length = 0x20
+    end
+
+    # S_FRAMEPROC appearing *after* S_LOCAL (modern MSVC layout)
+    fp = PDB::CodeView::SymbolPayloads::FrameProc.new
+    fp.frame_size = 0x30
+    fp_flags = PDB::CodeView::SymbolPayloads::FrameProc::Flags.new
+    fp_flags.encoded_local_base = 1 # rsp
+    fp_flags.encoded_param_base = 1 # rsp
+    fp_flags.has_eh = true
+    fp_flags.guard_cf = true
+    fp.flags = fp_flags
+
+    # Duplicate S_REGREL32 emitted alongside S_LOCAL
+    rr_p0 = PDB::CodeView::SymbolPayloads::RegRel32.new
+    rr_p0.name = "count"
+    rr_p0.register = 335 # rsp
+    rr_p0.offset = 0x50
+    rr_p0.type_index = 0x74
+
+    rr_stk_dup = PDB::CodeView::SymbolPayloads::RegRel32.new
+    rr_stk_dup.name = "tmpBuf"
+    rr_stk_dup.register = 335 # rsp
+    rr_stk_dup.offset = 32
+    rr_stk_dup.type_index = cls_ti
+
+    cs = PDB::CodeView::SymbolPayloads::CallSiteInfo.new
+    cs.segment = 1
+    cs.offset = 0x230
+    cs.type_index = cs_ptr
+
+    ha = PDB::CodeView::SymbolPayloads::HeapAllocSite.new
+    ha.call_site_section = 1
+    ha.call_site_offset = 0x240
+    ha.call_instruction_size = 5
+    ha.type_index = cls_ti
+
+    # Nested S_INLINESITE with encoded opcode 1 (code_offset = 0x28)
+    inl = PDB::CodeView::SymbolPayloads::InlineSite.new
+    inl.parent_offset = 0
+    inl.end_offset = 0
+    inl.inlinee_id = mfunc_id
+    inl.binary_annotations = [1, 0x28, 0].pack("C*")
+
+    fake_inlinee_cls = Struct.new(:inlinee, :file_id, :source_line_num)
+    inlinee_sub = Object.new
+    inlinee_sub.define_singleton_method(:at_inlinee) do |id|
+      id == mfunc_id ? fake_inlinee_cls.new(mfunc_id, 0, 77) : nil
+    end
+
+    checksums = Object.new
+    checksums.define_singleton_method(:at_offset) { |off| off == 0 ? FakeChecksum.new(10, :none, nil) : nil }
+    names = Object.new
+    names.define_singleton_method(:string_at) { |off| off == 10 ? "actor.hpp" : nil }
+
+    tls = PDB::CodeView::SymbolPayloads::Data32.new
+    tls.name = "g_tlsState"
+    tls.segment = 2
+    tls.offset = 0x10
+    tls.type_index = 0x74
+
+    mod = Object.new
+    mod.define_singleton_method(:symbols) do
+      [
+        FakeSymRec.new(:s_gproc32, pr),
+        FakeSymRec.new(:s_local, loc_p0),
+        FakeSymRec.new(:s_defrange_register, dr_p0_later),
+        FakeSymRec.new(:s_defrange_register, dr_p0_entry),
+        FakeSymRec.new(:s_local, loc_p1),
+        FakeSymRec.new(:s_defrange_register, dr_p1),
+        FakeSymRec.new(:s_local, loc_stk),
+        FakeSymRec.new(:s_defrange_framepointer_rel_full_scope, dr_stk),
+        FakeSymRec.new(:s_local, loc_reg),
+        FakeSymRec.new(:s_defrange_register, dr_reg),
+        FakeSymRec.new(:s_inlinesite, inl),
+        FakeSymRec.new(:s_inlinesite_end, nil),
+        FakeSymRec.new(:s_frameproc, fp),
+        FakeSymRec.new(:s_regrel32, rr_p0),
+        FakeSymRec.new(:s_regrel32, rr_stk_dup),
+        FakeSymRec.new(:s_callsiteinfo, cs),
+        FakeSymRec.new(:s_heapallocsite, ha),
+        FakeSymRec.new(:s_end, nil)
+      ]
+    end
+    mod.define_singleton_method(:file_checksums) { checksums }
+    mod.define_singleton_method(:inlinee_lines) { [inlinee_sub] }
+    mod.define_singleton_method(:line_fragments) { [] }
+
+    fake_pdb = Object.new
+    fake_pdb.define_singleton_method(:resolver) { FakeResolver.new(tpi_map, { fl_cls => [] }) }
+    fake_pdb.define_singleton_method(:tpi_stream) { tpi }
+    fake_pdb.define_singleton_method(:ipi_stream) { ipi }
+    fake_pdb.define_singleton_method(:dbi_stream) { FakeDbiStream.new(FakeDbiHeader.new(:amd64)) }
+    fake_pdb.define_singleton_method(:info_stream) { FakeInfoStream.new(FakeInfoHeader.new(FakeGuid.new("0000"), 1)) }
+    fake_pdb.define_singleton_method(:symbol_records) { FakeSymStream.new([FakeSymRec.new(:s_gthread32, tls)], []) }
+    fake_pdb.define_singleton_method(:load_all_modules!) { { 0 => mod } }
+    fake_pdb.define_singleton_method(:names) { names }
+    fake_pdb.define_singleton_method(:omap_from_src) { nil }
+
+    exporter = PdbGhidra::Exporter.new(fake_pdb, include_reg_locals: true)
+    ir, stats = exporter.build_ir
+    assert_equal 8, ir[:metadata][:pointer_size]
+    assert_equal 1, stats[:call_sites]
+    assert_equal 1, stats[:heap_alloc_sites]
+    assert_equal 1, stats[:inline_sites]
+
+    fn = ir[:functions].first
+    assert_equal "rsp", fn[:frame_local_base]
+    assert_equal "rsp", fn[:frame_param_base]
+    assert_includes fn[:frame_flags], "has_eh"
+    assert_includes fn[:frame_flags], "guard_cf"
+    assert_equal %w[count flags], fn[:params].map { |p| p[:name] }
+    assert_equal %w[rcx rdx], fn[:params].map { |p| p[:register] }
+    assert_equal 0x50, fn[:params][0][:offset]
+
+    # Duplicate S_REGREL32 for tmpBuf was deduplicated; vecReg has first_use_offset=0x18 and reg=xmm0l
+    assert_equal %w[tmpBuf vecReg], fn[:locals].map { |l| l[:name] }
+    assert_equal({ name: "tmpBuf", type_id: cls_ti, storage: "fp_rel", offset: 32 }, fn[:locals][0])
+    assert_equal({ name: "vecReg", type_id: 0x40, storage: "register", register: "xmm0l", first_use_offset: 0x18 }, fn[:locals][1])
+
+    assert_equal [[0x10230, cs_ti]], ir[:call_sites]
+    assert_equal [[0x10240, 5, cls_ti]], ir[:heap_alloc_sites]
+    assert_equal ["Actor::Tick"], ir[:inlinees]
+    assert_equal [[0x10228, 0, 0, 0, 77]], ir[:inline_sites]
+
+    tls_g = ir[:globals].first
+    assert_equal "tls_global", tls_g[:scope]
+    assert_equal 0x10, tls_g[:tls_offset]
+    assert_equal 0, tls_g[:rva]
+
+    Dir.mktmpdir do |dir|
+      out_json = File.join(dir, "out.json")
+      exporter.export_to_file(out_json)
+      parsed = JSON.parse(File.read(out_json))
+      assert_equal 1, parsed["schema_version"]
+      assert_equal [[0x10230, cs_ti]], parsed["call_sites"]
+      assert_equal ["Actor::Tick"], parsed["inlinees"]
+    end
+  end
 end

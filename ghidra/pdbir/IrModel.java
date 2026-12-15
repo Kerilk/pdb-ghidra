@@ -20,6 +20,10 @@ public final class IrModel {
         public List<PublicEntry> publics;
         public List<LabelEntry> labels;
         public List<SourceFileEntry> source_files;
+        public List<String> inlinees;
+        public List<long[]> call_sites;
+        public List<long[]> heap_alloc_sites;
+        public List<long[]> inline_sites;
         public List<long[]> line_entries;
     }
 
@@ -119,6 +123,8 @@ public final class IrModel {
         public String scope;
         public Integer type_id;
         public Integer frame_size;
+        public String frame_local_base;
+        public String frame_param_base;
         public List<String> frame_flags;
         public boolean no_return;
         public boolean this_eliminated;
@@ -156,11 +162,14 @@ public final class IrModel {
         public String storage;
         public String register;
         public Integer offset;
+        public Integer first_use_offset;
         public boolean dead;
     }
 
     public static final class GlobalEntry {
         public long rva;
+        public Integer tls_offset;
+        public Integer segment;
         public String name;
         public String short_name;
         public List<String> namespace;

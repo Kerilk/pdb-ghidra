@@ -12,6 +12,7 @@ Options (forwarded to build_ghidra_project.sh):
   --xenon             Switch program language to PowerPC:BE:64:Xenon-32addr before PDB import
   --analyze           Run Ghidra auto-analysis after PDB import (default: -noanalysis)
   --no-lines          Skip C13 source/line map import
+  --no-inlines        Skip S_INLINESITE inline call-site annotations
   --no-flatten        Disable flattening of anonymous nested structs inside parent structs
   --group-by-file     Place types in folders named after their defining header/source file
   --no-group-by-file  Disable file-based folders even on modern IPI PDBs
@@ -20,6 +21,7 @@ Options (forwarded to build_ghidra_project.sh):
 
 Environment:
   GHIDRA_HOME     Ghidra installation directory (default: ~/tools/ghidra)
+  GHIDRA_MAXMEM   Maximum JVM heap size for headless Ghidra (default: 8G)
   JAVA_HOME       JDK 25 directory (default: ~/tools/jdk-25 if present)
 EOF
 }

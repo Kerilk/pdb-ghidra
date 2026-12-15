@@ -5,11 +5,11 @@ Two-stage Microsoft PDB -> Ghidra pipeline built on [`ruby-pdb`](https://github.
 ## Architecture
 
 1. **Ruby IR Exporter (`exporter/`)**:
-   - Uses `ruby-pdb` (`~> 0.1`) to repair split-`LF_FIELDLIST` corruption, deduplicate/resolve forward references to canonical TPI records, preserve exact offsets/bitfields/base classes/vftable slots/varargs, split C++ namespaces cleanly outside `<...>` templates, extract type source/header locations (`IPI` `LF_UDT_MOD_SRC_LINE`/`LF_UDT_SRC_LINE` on modern PDBs, or heuristic C13 method attribution on older PDBs), extract function signatures + parameter names/registers + typed globals + publics, and normalize C13 source/line mappings into a versioned JSON IR (`schema_version: 1`).
+   - Uses `ruby-pdb` (`~> 0.1`) with single-pass uncached module streaming and streamed JSON output (`schema_version: 1`) so multi-hundred-MB / GB-scale modern PDBs export cleanly: repairs split-`LF_FIELDLIST` corruption, deduplicates/resolves forward references to canonical TPI records, preserves exact offsets/bitfields/base classes/vftable slots/varargs, splits C++ namespaces cleanly outside `<...>` templates, extracts type source/header locations (`IPI` `LF_UDT_MOD_SRC_LINE`/`LF_UDT_SRC_LINE` on modern PDBs, or heuristic C13 method attribution on older PDBs), decodes `S_LOCAL` + `S_DEFRANGE_*` live variable ranges, `S_CALLSITEINFO` indirect call sites, `S_HEAPALLOCSITE` typed heap allocations, `S_INLINESITE`/`S_INLINESITE2` + IPI `LF_FUNC_ID`/`LF_MFUNC_ID` inline sites, `S_GTHREAD32`/`S_LTHREAD32` TLS globals, `S_FRAMEPROC` flags/base pointers, OMAP-translated RVAs, and C13 source/line mappings.
 2. **Ghidra Java Importer (`ghidra/`)**:
-   - Modular `GhidraScript` (`ImportPdbIr.java` + `pdbir/*.java`) using Ghidra's bundled Gson:
+   - Streaming `JsonReader` `GhidraScript` (`ImportPdbIr.java` + `pdbir/*.java`) using Ghidra's bundled Gson:
      - Two-pass `DataTypeManager` import with exact PDB layout population, inferred natural/SIMD/`__declspec(align(N))` alignment propagation, verified safe struct packing (hiding alignment padding without shifting offsets), deterministic `_anon_*` types (hybrid flattening of anonymous structs inside structs, explicit named types inside unions), big-endian/little-endian bitfields (`insertBitFieldAt`), flattened `*__vftable` inheritance, and optional header/source folder grouping (`/PDB/<file.ext>/<namespace>/...`, enabled by default for modern IPI PDBs and opt-in for older PDBs).
-     - `SymbolTable` / `FunctionManager` import with `GhidraClass` hierarchy, `__thiscall` + varargs calling convention mapping, typed parameters, typed globals, and `MicrosoftDemangler`-demangled public symbols (including `??_C@_` string literals).
+     - `SymbolTable` / `FunctionManager` import with `GhidraClass` hierarchy, `__thiscall` + varargs calling convention mapping, typed parameters, x64/PPC stack & register locals, TLS template globals, `S_CALLSITEINFO` / `S_HEAPALLOCSITE` call signature overrides (`HighFunctionDBUtil.writeOverride`), `[inlined]` `PRE` comments, and `MicrosoftDemangler`-demangled public symbols (including `??_C@_` string literals).
      - `SourceFileManager` import for C13 source file checksums and address-to-line entries (Ghidra 11.2+ / 12.x).
 3. **Headless Wrappers (`scripts/pdb_to_gzf.sh`, `scripts/build_ghidra_project.sh`)**:
    - `pdb_to_gzf.sh` runs `pdb-export-ghidra`, `analyzeHeadless`, and `ExportGzf.java` in one command to produce a standalone `.gzf` archive (or `build_ghidra_project.sh` to keep the `.gpr`/`.rep` project directory).
@@ -33,7 +33,7 @@ Download `GhidraXenon-ghidra-<version>.zip` from [GitHub Releases](https://githu
 ```bash
 scripts/pdb_to_gzf.sh path/to/default.xex path/to/game.pdb path/to/default.xex.gzf --xenon
 ```
-Optional flags: `--xenon`, `--analyze`, `--no-lines`, `--no-flatten`, `--group-by-file`, `--no-group-by-file`, `--ir-out PATH`. Set `GHIDRA_HOME` (default `~/tools/ghidra`) and `JAVA_HOME` (JDK 25, default `~/tools/jdk-25` if present) as needed.
+Optional flags: `--xenon`, `--analyze`, `--no-lines`, `--no-inlines`, `--no-flatten`, `--group-by-file`, `--no-group-by-file`, `--ir-out PATH`. Set `GHIDRA_HOME` (default `~/tools/ghidra`), `GHIDRA_MAXMEM` (default `8G`), and `JAVA_HOME` (JDK 25, default `~/tools/jdk-25` if present) as needed.
 
 To keep the persistent Ghidra project directory (`.gpr`/`.rep`) as well, use `scripts/build_ghidra_project.sh`:
 ```bash
@@ -57,8 +57,7 @@ This derives `ppc_64_xenon.pspec`, compiles `ppc_64_xenon_be.sla` against your i
 
 ## Notes / Future Work
 
-- **Compiland provenance (`S_OBJNAME` / `S_COMPILE2`)**: Not yet surfaced in Ghidra (e.g., grouping or tagging functions by `.obj` / `.lib` origin such as game code vs. CRT/SDK libraries); tracked for a future design decision.
-- **Modern-PDB-only symbol records**: `S_LOCAL` + `S_DEFRANGE_*` variable location ranges, `S_INLINESITE` / `S_INLINESITE2` inline call sites, and `S_GTHREAD32` / `S_LTHREAD32` TLS globals are not yet imported.
+- **Compiland provenance (`S_OBJNAME` / `S_COMPILE2` / `S_COMPILE3`)**: Not yet surfaced in Ghidra (e.g., grouping or tagging functions by `.obj` / `.lib` origin such as game code vs. CRT/SDK libraries); tracked for a future design decision.
 
 ## License & Attribution
 

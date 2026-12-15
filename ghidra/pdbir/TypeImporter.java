@@ -37,6 +37,7 @@ public final class TypeImporter {
     private final Set<Integer> populatingComposites = new HashSet<>();
     private final Set<String> usedAnonNames = new HashSet<>();
     private final List<Composite> synthesizedComposites = new ArrayList<>();
+    private final Map<CategoryPath, List<IrModel.ConstantEntry>> pendingConstantsByCat = new LinkedHashMap<>();
 
     public int enumsCreated;
     public int structsCreated;
@@ -85,6 +86,28 @@ public final class TypeImporter {
     }
 
     public void importAll(TaskMonitor monitor) throws Exception {
+        importTypesAndVftables(monitor);
+
+        monitor.setMessage("PDB IR: Pass 3 - creating typedefs...");
+        if (ir.typedefs != null) {
+            for (IrModel.TypedefEntry te : ir.typedefs) {
+                monitor.checkCancelled();
+                importTypedef(te);
+            }
+        }
+
+        monitor.setMessage("PDB IR: Pass 3.5 - importing integer constants...");
+        if (ir.constants != null) {
+            for (IrModel.ConstantEntry c : ir.constants) {
+                monitor.checkCancelled();
+                addConstant(c);
+            }
+        }
+        finishConstants(monitor);
+    }
+
+    public void importTypesAndVftables(TaskMonitor monitor) throws Exception {
+        defById.clear();
         if (ir.types != null) {
             for (IrModel.TypeDef td : ir.types) {
                 defById.put(td.id, td);
@@ -100,11 +123,9 @@ public final class TypeImporter {
         monitor.setMessage("PDB IR: Pass 2.5 - inferring alignments and safe struct packing...");
         pass25AlignAndPack(monitor);
 
-        monitor.setMessage("PDB IR: Pass 3 - creating typedefs...");
-        pass3Typedefs(monitor);
-
-        monitor.setMessage("PDB IR: Pass 3.5 - importing integer constants...");
-        importConstants(monitor);
+        synthesizedComposites.clear();
+        populatedComposites.clear();
+        populatingComposites.clear();
     }
 
     public DataType resolve(Integer typeId) {
@@ -1475,48 +1496,41 @@ public final class TypeImporter {
         };
     }
 
-    private void pass3Typedefs(TaskMonitor monitor) throws Exception {
-        if (ir.typedefs == null) {
+    public void importTypedef(IrModel.TypedefEntry te) {
+        if (te == null || te.short_name == null || te.short_name.isEmpty()) {
             return;
         }
-        for (IrModel.TypedefEntry te : ir.typedefs) {
-            monitor.checkCancelled();
-            if (te.short_name == null || te.short_name.isEmpty()) {
-                continue;
-            }
-            DataType target = resolve(te.target_id);
-            if (target == null || target == DataType.DEFAULT) {
-                continue;
-            }
-            String name = sanitizeComponentName(te.short_name);
-            if (name.equals(target.getName())) {
-                continue;
-            }
-            CategoryPath cat = categoryFor(te.namespace);
-            try {
-                TypedefDataType tdt = new TypedefDataType(cat, name, target, dtm);
-                dtm.addDataType(tdt, DataTypeConflictHandler.KEEP_HANDLER);
-                typedefsCreated++;
-            } catch (Exception ex) {
-                Msg.debug(this, "Skipping typedef " + te.name + ": " + ex.getMessage());
-            }
+        DataType target = resolve(te.target_id);
+        if (target == null || target == DataType.DEFAULT) {
+            return;
+        }
+        String name = sanitizeComponentName(te.short_name);
+        if (name.equals(target.getName())) {
+            return;
+        }
+        CategoryPath cat = categoryFor(te.namespace);
+        try {
+            TypedefDataType tdt = new TypedefDataType(cat, name, target, dtm);
+            dtm.addDataType(tdt, DataTypeConflictHandler.KEEP_HANDLER);
+            typedefsCreated++;
+        } catch (Exception ex) {
+            Msg.debug(this, "Skipping typedef " + te.name + ": " + ex.getMessage());
         }
     }
 
-    private void importConstants(TaskMonitor monitor) throws Exception {
-        if (ir.constants == null || ir.constants.isEmpty()) {
+    public void addConstant(IrModel.ConstantEntry c) {
+        if (c == null || c.short_name == null || c.short_name.isEmpty()) {
             return;
         }
-        Map<CategoryPath, List<IrModel.ConstantEntry>> byCat = new LinkedHashMap<>();
-        for (IrModel.ConstantEntry c : ir.constants) {
-            monitor.checkCancelled();
-            if (c.short_name == null || c.short_name.isEmpty()) {
-                continue;
-            }
-            CategoryPath cat = categoryFor(c.namespace);
-            byCat.computeIfAbsent(cat, k -> new ArrayList<>()).add(c);
+        CategoryPath cat = categoryFor(c.namespace);
+        pendingConstantsByCat.computeIfAbsent(cat, k -> new ArrayList<>()).add(c);
+    }
+
+    public void finishConstants(TaskMonitor monitor) throws Exception {
+        if (pendingConstantsByCat.isEmpty()) {
+            return;
         }
-        for (Map.Entry<CategoryPath, List<IrModel.ConstantEntry>> group : byCat.entrySet()) {
+        for (Map.Entry<CategoryPath, List<IrModel.ConstantEntry>> group : pendingConstantsByCat.entrySet()) {
             monitor.checkCancelled();
             int byteSize = 4;
             for (IrModel.ConstantEntry c : group.getValue()) {
@@ -1548,6 +1562,7 @@ public final class TypeImporter {
                 dtm.addDataType(edt, DataTypeConflictHandler.REPLACE_HANDLER);
             }
         }
+        pendingConstantsByCat.clear();
     }
 
     private DataType buildLazyType(IrModel.TypeDef def) {
