@@ -175,6 +175,7 @@ public final class IrModel {
         public List<String> namespace;
         public String scope;
         public Integer type_id;
+        public Integer vftable_class_id;
     }
 
     public static final class PublicEntry {
